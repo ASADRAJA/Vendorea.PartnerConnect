@@ -1473,6 +1473,22 @@ public class ApiClient
         }
     }
 
+    public async Task<(bool Success, string? Error)> ChangePortalUserPasswordAsync(Guid id, string currentPassword, string newPassword)
+    {
+        try
+        {
+            var response = await _httpClient.PostAsJsonAsync(
+                $"/api/admin/portal-users/{id}/change-password",
+                new { CurrentPassword = currentPassword, NewPassword = newPassword });
+            return await ReadResultAsync(response);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to change password for portal user {Id}", id);
+            return (false, ex.Message);
+        }
+    }
+
     public async Task<(bool Success, string? Error)> DeletePortalUserAsync(Guid id)
     {
         try

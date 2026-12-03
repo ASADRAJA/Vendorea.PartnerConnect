@@ -126,6 +126,32 @@ public class AdminPortalUsersController : ControllerBase
         return NoContent();
     }
 
+    /// <summary>
+    /// Changes a user's own password after verifying their current one. Unlike <see cref="ResetPassword"/>
+    /// (an admin resetting someone else's), this is the self-service path: knowing the current password is
+    /// the authorization, so it is safe against a hijacked session being used to silently take the account.
+    /// </summary>
+    [HttpPost("{id:guid}/change-password")]
+    public async Task<IActionResult> ChangePassword(Guid id, [FromBody] ChangePortalUserPasswordRequest request, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(request.CurrentPassword) || string.IsNullOrWhiteSpace(request.NewPassword))
+            return BadRequest(new { error = "Current and new passwords are required." });
+        if (request.NewPassword.Length < 12)
+            return BadRequest(new { error = "New password must be at least 12 characters." });
+
+        var user = await _db.AdminPortalUsers.FindAsync(new object?[] { id }, ct);
+        if (user is null || !user.IsActive)
+            return NotFound();
+
+        if (!PortalPasswordHasher.Verify(user.PasswordHash, request.CurrentPassword))
+            return BadRequest(new { error = "Your current password is incorrect." });
+
+        user.PasswordHash = PortalPasswordHasher.Hash(request.NewPassword);
+        await _db.SaveChangesAsync(ct);
+        _logger.LogInformation("Admin portal user {UserId} changed their own password", id);
+        return NoContent();
+    }
+
     /// <summary>Deletes a portal user.</summary>
     [HttpDelete("{id:guid}")]
     public async Task<IActionResult> Delete(Guid id, CancellationToken ct)
@@ -158,5 +184,6 @@ public record AuthenticatePortalUserRequest(string Username, string Password);
 public record CreatePortalUserRequest(string Username, string Password, string Role, string? DisplayName);
 public record UpdatePortalUserRequest(string Role, bool IsActive, string? DisplayName);
 public record ResetPortalUserPasswordRequest(string NewPassword);
+public record ChangePortalUserPasswordRequest(string CurrentPassword, string NewPassword);
 public record PortalUserDto(
     Guid Id, string Username, string DisplayName, string Role, bool IsActive, DateTime CreatedAt, DateTime? LastLoginAt);
