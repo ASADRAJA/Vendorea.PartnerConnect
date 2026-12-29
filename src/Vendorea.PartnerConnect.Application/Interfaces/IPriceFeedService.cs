@@ -142,7 +142,11 @@ public record PriceFeedUploadDto(
     int ErrorCount,
     DateTime UploadedAt,
     DateTime? ProcessedAt,
-    DateTime? PushedToMerchant360At);
+    DateTime? PushedToMerchant360At,
+
+    /// <summary>The dealer account this file was published against, null when unattributed.</summary>
+    int? TenantPartnerAccountId = null,
+    string? AccountNumber = null);
 
 /// <summary>
 /// DTO for price feed upload details.

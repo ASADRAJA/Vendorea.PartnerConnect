@@ -64,6 +64,10 @@ public class AdminPriceFeedsController : ControllerBase
             DealerName = merchantNames.TryGetValue(u.DealerId, out var name) ? name : $"Merchant #{u.DealerId}",
             u.TradingPartnerCode,
             u.TradingPartnerName,
+            // Which of the dealer's accounts this price file was published against. Null on rows
+            // uploaded before accounts were attributed, and on dealers with no default.
+            u.TenantPartnerAccountId,
+            u.AccountNumber,
             u.FileName,
             Status = u.Status.ToString(),
             u.RecordCount,

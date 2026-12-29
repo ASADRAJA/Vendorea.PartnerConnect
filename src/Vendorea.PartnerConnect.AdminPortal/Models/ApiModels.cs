@@ -288,6 +288,13 @@ public class PriceFeedUploadDto
     public int TradingPartnerId { get; set; }
     public string? TradingPartnerCode { get; set; }
     public string? TradingPartnerName { get; set; }
+
+    /// <summary>The dealer account this price file was published against, if known.</summary>
+    public int? TenantPartnerAccountId { get; set; }
+
+    /// <summary>That account's number, for display.</summary>
+    public string? AccountNumber { get; set; }
+
     public string FileName { get; set; } = string.Empty;
     public string Status { get; set; } = string.Empty;
     public int RecordCount { get; set; }

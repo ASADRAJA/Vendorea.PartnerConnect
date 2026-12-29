@@ -20,6 +20,7 @@ public class PriceFeedService : IPriceFeedService
     private readonly ISprProductContentRepository _sprProductContentRepository;
     private readonly ITradingPartnerRepository _tradingPartnerRepository;
     private readonly ITenantRepository _tenantRepository;
+    private readonly ITenantPartnerAccountRepository _accountRepository;
     private readonly IDocumentStorage _documentStorage;
     private readonly ISprPriceFeedParser _sprParser;
     private readonly IMerchant360Client _merchant360Client;
@@ -32,6 +33,7 @@ public class PriceFeedService : IPriceFeedService
         ISprProductContentRepository sprProductContentRepository,
         ITradingPartnerRepository tradingPartnerRepository,
         ITenantRepository tenantRepository,
+        ITenantPartnerAccountRepository accountRepository,
         IDocumentStorage documentStorage,
         ISprPriceFeedParser sprParser,
         IMerchant360Client merchant360Client,
@@ -43,6 +45,7 @@ public class PriceFeedService : IPriceFeedService
         _sprProductContentRepository = sprProductContentRepository;
         _tradingPartnerRepository = tradingPartnerRepository;
         _tenantRepository = tenantRepository;
+        _accountRepository = accountRepository;
         _documentStorage = documentStorage;
         _sprParser = sprParser;
         _merchant360Client = merchant360Client;
@@ -111,10 +114,25 @@ public class PriceFeedService : IPriceFeedService
         // inserted as Pending is advertised as ready before its file exists: the worker claimed one
         // less than a second after insert, while 27MB was still being written, found no StoragePath
         // and failed the upload for good. It becomes Pending below, once the bytes are stored.
+        // Which account this price file belongs to. A partner publishes its file against ONE of a
+        // dealer's accounts - the default - and an upload that does not say which is a price list
+        // with no stated basis. Nullable because a dealer with no default (several accounts, none
+        // nominated) must still be able to upload; the row then simply records that it is unknown.
+        var defaultAccount = await _accountRepository.GetDefaultAccountAsync(
+            dealerId, tradingPartner.Id, cancellationToken);
+
+        if (defaultAccount is null)
+        {
+            _logger.LogWarning(
+                "Dealer {DealerId} has no default {PartnerCode} account; upload {FileName} is not attributed to one",
+                dealerId, tradingPartnerCode, fileName);
+        }
+
         var upload = new PriceFeedUpload
         {
             DealerId = dealerId,
             TradingPartnerId = tradingPartner.Id,
+            TenantPartnerAccountId = defaultAccount?.Id,
             FileName = fileName,
             FileHash = fileHash,
             FileSizeBytes = fileBytes.Length,
@@ -462,7 +480,9 @@ public class PriceFeedService : IPriceFeedService
             u.ErrorCount,
             u.UploadedAt,
             u.ProcessedAt,
-            u.PushedToMerchant360At
+            u.PushedToMerchant360At,
+            u.TenantPartnerAccountId,
+            u.TenantPartnerAccount?.AccountNumber
         )).ToList();
     }
 
@@ -494,7 +514,9 @@ public class PriceFeedService : IPriceFeedService
             u.ErrorCount,
             u.UploadedAt,
             u.ProcessedAt,
-            u.PushedToMerchant360At
+            u.PushedToMerchant360At,
+            u.TenantPartnerAccountId,
+            u.TenantPartnerAccount?.AccountNumber
         )).ToList();
     }
 

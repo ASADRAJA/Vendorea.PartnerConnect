@@ -17,6 +17,7 @@ public class PriceFeedUploadRepository : IPriceFeedUploadRepository
     {
         return await _context.PriceFeedUploads
             .Include(u => u.TradingPartner)
+            .Include(u => u.TenantPartnerAccount)
             .FirstOrDefaultAsync(u => u.Id == id, cancellationToken);
     }
 
@@ -27,6 +28,7 @@ public class PriceFeedUploadRepository : IPriceFeedUploadRepository
     {
         var query = _context.PriceFeedUploads
             .Include(u => u.TradingPartner)
+            .Include(u => u.TenantPartnerAccount)
             .Where(u => u.DealerId == dealerId)
             .OrderByDescending(u => u.UploadedAt);
 
@@ -46,6 +48,7 @@ public class PriceFeedUploadRepository : IPriceFeedUploadRepository
     {
         var query = _context.PriceFeedUploads
             .Include(u => u.TradingPartner)
+            .Include(u => u.TenantPartnerAccount)
             .Where(u => u.DealerId == dealerId && u.TradingPartnerId == tradingPartnerId)
             .OrderByDescending(u => u.UploadedAt);
 
@@ -64,6 +67,7 @@ public class PriceFeedUploadRepository : IPriceFeedUploadRepository
     {
         return await _context.PriceFeedUploads
             .Include(u => u.TradingPartner)
+            .Include(u => u.TenantPartnerAccount)
             .Where(u => u.DealerId == dealerId &&
                         u.TradingPartnerId == tradingPartnerId &&
                         u.Status == PriceFeedUploadStatus.Completed)
@@ -212,6 +216,7 @@ public class PriceFeedUploadRepository : IPriceFeedUploadRepository
     {
         var query = _context.PriceFeedUploads
             .Include(u => u.TradingPartner)
+            .Include(u => u.TenantPartnerAccount)
             .Where(u => u.Status == status)
             .OrderBy(u => u.UploadedAt);
 
@@ -239,6 +244,7 @@ public class PriceFeedUploadRepository : IPriceFeedUploadRepository
     {
         var query = _context.PriceFeedUploads
             .Include(u => u.TradingPartner)
+            .Include(u => u.TenantPartnerAccount)
             .AsQueryable();
 
         if (dealerId.HasValue)
