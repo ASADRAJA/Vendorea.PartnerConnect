@@ -1,0 +1,220 @@
+using FluentAssertions;
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
+using Vendorea.PartnerConnect.Application.Interfaces;
+using Vendorea.PartnerConnect.Application.Services;
+using Vendorea.PartnerConnect.Domain.Entities;
+using Xunit;
+
+namespace Vendorea.PartnerConnect.UnitTests.Services;
+
+/// <summary>
+/// Registering a dealer's several accounts with one partner in a single request.
+/// </summary>
+/// <remarks>
+/// A dealer holds more than one account with S.P. Richards — 0033822.00, .01, .02, sometimes a
+/// separate group such as 4434433.11. The partner publishes the price file against one of them,
+/// and orders may be placed against any. The request now carries the set and nominates which is
+/// the default.
+/// </remarks>
+public class MultiAccountConnectionRequestTests
+{
+    private const string ExternalTenantId = "4";
+    private const int PartnerId = 1;
+    private const int OrgId = 1;
+
+    private readonly Mock<IOrganizationRepository> _orgs = new();
+    private readonly Mock<ITenantPartnerAccountRepository> _accounts = new();
+    private readonly List<TenantPartnerAccount> _existing = new();
+    private readonly List<TenantPartnerAccount> _added = new();
+    private readonly TenantConnectionService _service;
+
+    public MultiAccountConnectionRequestTests()
+    {
+        _orgs.Setup(o => o.GetByIdWithPartnersAsync(OrgId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Organization
+            {
+                Id = OrgId,
+                Code = "VENDOREA",
+                Name = "Vendorea",
+                Status = OrganizationStatus.Active,
+                Partners = new List<OrganizationPartner> { new() { TradingPartnerId = PartnerId } }
+            });
+
+        _accounts.Setup(a => a.GetConnectionsAsync(OrgId, null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => _existing);
+
+        var nextId = 40;
+        _accounts.Setup(a => a.AddAsync(It.IsAny<TenantPartnerAccount>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((TenantPartnerAccount a, CancellationToken _) =>
+            {
+                a.Id = ++nextId;
+                _added.Add(a);
+                return a;
+            });
+
+        _service = new TenantConnectionService(
+            _orgs.Object, _accounts.Object, NullLogger<TenantConnectionService>.Instance);
+    }
+
+    private static RequestConnectionInput Request(params RequestConnectionAccountInput[] accounts) =>
+        new(PartnerId, ExternalTenantId, AccountNumber: string.Empty, Accounts: accounts);
+
+    // ---- the shape this change exists for ----
+
+    [Fact]
+    public async Task Several_accounts_are_registered_from_one_request()
+    {
+        var result = await _service.RequestConnectionAsync(OrgId, Request(
+            new("0033822.00", DisplayName: "Main account", IsDefault: true),
+            new("0033822.01", DisplayName: "Will call", IsDefault: false),
+            new("4434433.11", DisplayName: "Contract pricing", IsDefault: false)));
+
+        result.Success.Should().BeTrue();
+        result.Accounts.Should().HaveCount(3);
+        _added.Select(a => a.AccountNumber)
+            .Should().BeEquivalentTo("0033822.00", "0033822.01", "4434433.11");
+    }
+
+    [Fact]
+    public async Task The_nominated_default_is_carried_on_the_pending_row()
+    {
+        // The nomination has to survive until approval, or whichever row an admin approved first
+        // would become the account the dealer's prices come from. Pending rows sit outside the
+        // unique index, which is filtered on "TenantId IS NOT NULL", so this cannot collide.
+        await _service.RequestConnectionAsync(OrgId, Request(
+            new("0033822.00", IsDefault: false),
+            new("0033822.01", IsDefault: true)));
+
+        _added.Single(a => a.AccountNumber == "0033822.01").IsDefault.Should().BeTrue();
+        _added.Single(a => a.AccountNumber == "0033822.00").IsDefault.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task The_default_leads_the_returned_list()
+    {
+        var result = await _service.RequestConnectionAsync(OrgId, Request(
+            new("0033822.01", IsDefault: false),
+            new("0033822.00", IsDefault: true)));
+
+        result.Accounts![0].AccountNumber.Should().Be("0033822.00");
+    }
+
+    [Fact]
+    public async Task Each_account_keeps_its_own_label_and_group_code()
+    {
+        await _service.RequestConnectionAsync(OrgId, Request(
+            new("0033822.00", SpecialIdentifyingCode: "GRP-1", DisplayName: "Main", IsDefault: true),
+            new("0033822.01", SpecialIdentifyingCode: null, DisplayName: "Will call", IsDefault: false)));
+
+        var willCall = _added.Single(a => a.AccountNumber == "0033822.01");
+        willCall.DisplayName.Should().Be("Will call");
+        // Falls back to the account number so a connection is never born unable to order.
+        willCall.SpecialIdentifyingCode.Should().Be("0033822.01");
+        _added.Single(a => a.AccountNumber == "0033822.00").SpecialIdentifyingCode.Should().Be("GRP-1");
+    }
+
+    // ---- validation ----
+
+    [Fact]
+    public async Task A_request_with_no_default_is_refused()
+    {
+        var result = await _service.RequestConnectionAsync(OrgId, Request(
+            new("0033822.00", IsDefault: false),
+            new("0033822.01", IsDefault: false)));
+
+        result.Success.Should().BeFalse();
+        result.ErrorCode.Should().Be(ConnectionRequestErrors.NoDefaultAccount);
+        _added.Should().BeEmpty("a rejected submission applies none of itself");
+    }
+
+    [Fact]
+    public async Task A_request_with_two_defaults_is_refused()
+    {
+        var result = await _service.RequestConnectionAsync(OrgId, Request(
+            new("0033822.00", IsDefault: true),
+            new("0033822.01", IsDefault: true)));
+
+        result.ErrorCode.Should().Be(ConnectionRequestErrors.MultipleDefaultAccounts);
+        _added.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task A_repeated_account_number_is_refused()
+    {
+        var result = await _service.RequestConnectionAsync(OrgId, Request(
+            new("0033822.00", IsDefault: true),
+            new("0033822.00", IsDefault: false)));
+
+        result.ErrorCode.Should().Be(ConnectionRequestErrors.DuplicateAccountNumber);
+        _added.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task An_empty_list_is_refused()
+    {
+        var result = await _service.RequestConnectionAsync(OrgId, Request());
+
+        result.ErrorCode.Should().Be(ConnectionRequestErrors.EmptyAccountList);
+    }
+
+    [Fact]
+    public async Task An_account_the_dealer_already_has_is_refused()
+    {
+        _existing.Add(new TenantPartnerAccount
+        {
+            Id = 1, OrganizationId = OrgId, ExternalTenantId = ExternalTenantId,
+            TradingPartnerId = PartnerId, AccountNumber = "0033822.00",
+            ApprovalStatus = ConnectionApprovalStatus.Approved
+        });
+
+        var result = await _service.RequestConnectionAsync(OrgId, Request(
+            new RequestConnectionAccountInput("0033822.00", IsDefault: true)));
+
+        result.ErrorCode.Should().Be(ConnectionRequestErrors.DuplicateAccountNumber);
+    }
+
+    [Fact]
+    public async Task A_second_account_for_a_dealer_who_already_has_one_is_allowed()
+    {
+        // The old rule refused any second connection for a tenant and partner outright, which is
+        // exactly what a dealer with several accounts needs to do.
+        _existing.Add(new TenantPartnerAccount
+        {
+            Id = 1, OrganizationId = OrgId, ExternalTenantId = ExternalTenantId,
+            TradingPartnerId = PartnerId, AccountNumber = "0033822.00",
+            ApprovalStatus = ConnectionApprovalStatus.Approved
+        });
+
+        var result = await _service.RequestConnectionAsync(OrgId, Request(
+            new RequestConnectionAccountInput("0033822.01", IsDefault: true)));
+
+        result.Success.Should().BeTrue();
+        _added.Should().ContainSingle().Which.AccountNumber.Should().Be("0033822.01");
+    }
+
+    // ---- the older contract ----
+
+    [Fact]
+    public async Task A_single_account_request_still_works_and_is_the_default()
+    {
+        // Callers that have not moved to the list keep working, so the two systems deploy
+        // independently. One account is the default by definition.
+        var result = await _service.RequestConnectionAsync(
+            OrgId, new RequestConnectionInput(PartnerId, ExternalTenantId, "0033822.00"));
+
+        result.Success.Should().BeTrue();
+        _added.Should().ContainSingle();
+        _added[0].AccountNumber.Should().Be("0033822.00");
+        _added[0].IsDefault.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task A_request_with_neither_shape_is_refused()
+    {
+        var result = await _service.RequestConnectionAsync(
+            OrgId, new RequestConnectionInput(PartnerId, ExternalTenantId, AccountNumber: ""));
+
+        result.ErrorCode.Should().Be(ConnectionRequestErrors.EmptyAccountList);
+    }
+}

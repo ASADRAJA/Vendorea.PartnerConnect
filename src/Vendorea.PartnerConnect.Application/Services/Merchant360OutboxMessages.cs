@@ -13,6 +13,12 @@ public static class Merchant360OutboxMessageTypes
     public const string Shipment = "Merchant360Shipment";
     public const string Invoice = "Merchant360Invoice";
     public const string InventorySnapshot = "Merchant360InventorySnapshot";
+
+    /// <summary>
+    /// A connection's approval state changed, carrying the accounts affected. This is how
+    /// Merchant360 learns the per-account ids it must send on orders and live price checks.
+    /// </summary>
+    public const string SubscriptionStatus = "Merchant360SubscriptionStatus";
 }
 
 /// <summary>Outbox envelope for a Merchant360 order status callback (POST …/orders/status).</summary>
@@ -44,4 +50,10 @@ public record Merchant360InventorySnapshotOutboxPayload
 {
     public int MerchantId { get; init; }
     public SupplierInventorySnapshotNotificationRequest Request { get; init; } = new();
+}
+
+/// <summary>Outbox envelope for a connection status change (POST .../subscription-status-changed).</summary>
+public record Merchant360SubscriptionStatusOutboxPayload
+{
+    public SubscriptionStatusChangedDto Request { get; init; } = new();
 }

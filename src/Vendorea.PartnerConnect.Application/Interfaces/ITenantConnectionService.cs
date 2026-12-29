@@ -18,13 +18,60 @@ public record RequestConnectionInput(
     /// <summary>The dealer's business name - not the contact's. Optional, so older callers still work.</summary>
     string? BusinessName = null,
     /// <summary>How to reach the contact. Optional, for the same reason.</summary>
-    string? ContactEmail = null);
+    string? ContactEmail = null,
+
+    /// <summary>
+    /// The dealer's accounts with this partner, exactly one of them the default.
+    /// </summary>
+    /// <remarks>
+    /// Empty means the caller is on the single-account contract: <see cref="AccountNumber"/> is
+    /// used instead and becomes the default. Kept so the two systems can deploy independently.
+    /// </remarks>
+    IReadOnlyList<RequestConnectionAccountInput>? Accounts = null);
+
+/// <summary>One account on a connection request.</summary>
+/// <param name="AccountNumber">The dealer's account number with the partner.</param>
+/// <param name="SpecialIdentifyingCode">
+/// Partner-specific. For SPR this is also the web-service group code; falls back to the account
+/// number when not supplied, so a connection is never born unable to order.
+/// </param>
+/// <param name="DisplayName">The dealer's own label. "0033822.01" tells an operator nothing.</param>
+/// <param name="IsDefault">
+/// Whether the partner publishes the price file against this account. Exactly one per request.
+/// </param>
+public record RequestConnectionAccountInput(
+    string AccountNumber,
+    string? SpecialIdentifyingCode = null,
+    string? DisplayName = null,
+    bool IsDefault = false);
 
 /// <summary>Outcome of a connection request.</summary>
-public record RequestConnectionResult(bool Success, string? Error, TenantPartnerAccount? Connection)
+public record RequestConnectionResult(
+    bool Success,
+    string? Error,
+    TenantPartnerAccount? Connection,
+    /// <summary>Every account created by the request. The default is first.</summary>
+    IReadOnlyList<TenantPartnerAccount>? Accounts = null,
+    /// <summary>A machine-readable reason, so callers can map to a specific 422.</summary>
+    string? ErrorCode = null)
 {
-    public static RequestConnectionResult Failed(string error) => new(false, error, null);
-    public static RequestConnectionResult Succeeded(TenantPartnerAccount connection) => new(true, null, connection);
+    public static RequestConnectionResult Failed(string error, string? errorCode = null)
+        => new(false, error, null, null, errorCode);
+
+    public static RequestConnectionResult Succeeded(TenantPartnerAccount connection)
+        => new(true, null, connection, new[] { connection });
+
+    public static RequestConnectionResult Succeeded(IReadOnlyList<TenantPartnerAccount> accounts)
+        => new(true, null, accounts.FirstOrDefault(a => a.IsDefault) ?? accounts[0], accounts);
+}
+
+/// <summary>Why a connection request was refused, for mapping to a specific HTTP error.</summary>
+public static class ConnectionRequestErrors
+{
+    public const string EmptyAccountList = "EMPTY_ACCOUNT_LIST";
+    public const string NoDefaultAccount = "NO_DEFAULT_ACCOUNT";
+    public const string MultipleDefaultAccounts = "MULTIPLE_DEFAULT_ACCOUNTS";
+    public const string DuplicateAccountNumber = "DUPLICATE_ACCOUNT_NUMBER";
 }
 
 /// <summary>Result of a cancel/unsubscribe state change, mapping to HTTP outcomes.</summary>

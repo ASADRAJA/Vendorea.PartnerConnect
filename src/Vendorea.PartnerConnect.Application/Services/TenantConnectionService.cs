@@ -27,8 +27,29 @@ public class TenantConnectionService : ITenantConnectionService
     {
         if (string.IsNullOrWhiteSpace(input.ExternalTenantId))
             return RequestConnectionResult.Failed("Tenant's org id is required");
-        if (string.IsNullOrWhiteSpace(input.AccountNumber))
-            return RequestConnectionResult.Failed("Partner account number is required");
+        // Normalise the two shapes into one. A caller on the single-account contract supplies
+        // AccountNumber; one on the new contract supplies Accounts. Both end up as a list, so the
+        // rest of this method has a single case to reason about.
+        var requested = NormaliseAccounts(input);
+        if (requested.Count == 0)
+            return RequestConnectionResult.Failed(
+                "At least one partner account is required", ConnectionRequestErrors.EmptyAccountList);
+
+        var duplicate = requested
+            .GroupBy(a => a.AccountNumber, StringComparer.OrdinalIgnoreCase)
+            .FirstOrDefault(g => g.Count() > 1);
+        if (duplicate is not null)
+            return RequestConnectionResult.Failed(
+                $"Account number '{duplicate.Key}' appears more than once",
+                ConnectionRequestErrors.DuplicateAccountNumber);
+
+        var defaults = requested.Count(a => a.IsDefault);
+        if (defaults == 0)
+            return RequestConnectionResult.Failed(
+                "Exactly one account must be marked default", ConnectionRequestErrors.NoDefaultAccount);
+        if (defaults > 1)
+            return RequestConnectionResult.Failed(
+                "Only one account may be marked default", ConnectionRequestErrors.MultipleDefaultAccounts);
 
         var org = await _organizationRepository.GetByIdWithPartnersAsync(organizationId, cancellationToken);
         if (org is null)
@@ -38,43 +59,101 @@ public class TenantConnectionService : ITenantConnectionService
         if (org.Partners.All(p => p.TradingPartnerId != input.TradingPartnerId))
             return RequestConnectionResult.Failed("Partner is not enabled for this organization");
 
-        if (await _connectionRepository.ConnectionExistsAsync(
-                organizationId, input.ExternalTenantId, input.TradingPartnerId, cancellationToken))
+        // Existing accounts are compared by NUMBER, not by tenant+partner. The old check refused a
+        // second connection for a tenant and partner outright, which is exactly what a dealer with
+        // several accounts needs.
+        var existing = await FindConnectionsAsync(
+            organizationId, input.ExternalTenantId, input.TradingPartnerId, cancellationToken);
+        var existingNumbers = existing
+            .Where(c => c.ApprovalStatus != ConnectionApprovalStatus.Cancelled)
+            .Select(c => c.AccountNumber)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var alreadyThere = requested.FirstOrDefault(a => existingNumbers.Contains(a.AccountNumber));
+        if (alreadyThere is not null)
+            return RequestConnectionResult.Failed(
+                $"A connection already exists for account '{alreadyThere.AccountNumber}'",
+                ConnectionRequestErrors.DuplicateAccountNumber);
+
+        var confirmationJson = input.ConfirmationFields is { Count: > 0 }
+            ? JsonSerializer.Serialize(input.ConfirmationFields)
+            : null;
+
+        var created = new List<TenantPartnerAccount>(requested.Count);
+        foreach (var account in requested)
         {
-            return RequestConnectionResult.Failed("A connection already exists for this tenant and partner");
+            var connection = new TenantPartnerAccount
+            {
+                OrganizationId = organizationId,
+                ExternalTenantId = input.ExternalTenantId,
+                TradingPartnerId = input.TradingPartnerId,
+                AccountNumber = account.AccountNumber,
+                DisplayName = account.DisplayName,
+                // The nomination is carried on the pending row. The unique index is filtered on
+                // "TenantId IS NOT NULL", so several pending rows nominating a default cannot
+                // collide - and approval then knows which account the dealer chose rather than
+                // making whichever row an admin happened to approve first the default.
+                IsDefault = account.IsDefault,
+                BusinessName = input.BusinessName,
+                ContactFirstName = input.ContactFirstName,
+                ContactLastName = input.ContactLastName,
+                ContactEmail = input.ContactEmail,
+                // The SPR BuyerOrg/GroupCode (SpecialIdentifyingCode) is required to place orders
+                // but isn't always supplied. Fall back to the account number so a connection is
+                // never born unable to order; an explicit value still takes precedence.
+                SpecialIdentifyingCode = string.IsNullOrWhiteSpace(account.SpecialIdentifyingCode)
+                    ? account.AccountNumber
+                    : account.SpecialIdentifyingCode,
+                Notes = input.Notes,
+                ConfirmationFieldsJson = confirmationJson,
+                ApprovalStatus = ConnectionApprovalStatus.Pending,
+                IsActive = false,
+                CreatedAt = DateTime.UtcNow
+            };
+
+            created.Add(await _connectionRepository.AddAsync(connection, cancellationToken));
         }
 
-        var connection = new TenantPartnerAccount
-        {
-            OrganizationId = organizationId,
-            ExternalTenantId = input.ExternalTenantId,
-            TradingPartnerId = input.TradingPartnerId,
-            AccountNumber = input.AccountNumber,
-            BusinessName = input.BusinessName,
-            ContactFirstName = input.ContactFirstName,
-            ContactLastName = input.ContactLastName,
-            ContactEmail = input.ContactEmail,
-            // The SPR BuyerOrg/GroupCode (SpecialIdentifyingCode) is required to place orders but
-            // isn't always supplied on the connection request. Fall back to the account number so a
-            // connection is never born unable to order; an explicit value still takes precedence.
-            SpecialIdentifyingCode = string.IsNullOrWhiteSpace(input.SpecialIdentifyingCode)
-                ? input.AccountNumber
-                : input.SpecialIdentifyingCode,
-            Notes = input.Notes,
-            ConfirmationFieldsJson = input.ConfirmationFields is { Count: > 0 }
-                ? JsonSerializer.Serialize(input.ConfirmationFields)
-                : null,
-            ApprovalStatus = ConnectionApprovalStatus.Pending,
-            IsActive = false,
-            CreatedAt = DateTime.UtcNow
-        };
-
-        var created = await _connectionRepository.AddAsync(connection, cancellationToken);
         _logger.LogInformation(
-            "Connection {ConnectionId} requested: org {OrgId}, partner {PartnerId}, tenant org-id {ExternalTenantId}",
-            created.Id, organizationId, input.TradingPartnerId, input.ExternalTenantId);
+            "Connection requested with {AccountCount} account(s): org {OrgId}, partner {PartnerId}, tenant org-id {ExternalTenantId}",
+            created.Count, organizationId, input.TradingPartnerId, input.ExternalTenantId);
 
-        return RequestConnectionResult.Succeeded(created);
+        // The nominated default leads, so a caller reading the first element gets the account the
+        // price file will be published against.
+        var defaultNumber = requested.First(a => a.IsDefault).AccountNumber;
+        var ordered = created
+            .OrderByDescending(c => string.Equals(c.AccountNumber, defaultNumber, StringComparison.OrdinalIgnoreCase))
+            .ThenBy(c => c.Id)
+            .ToList();
+
+        return RequestConnectionResult.Succeeded(ordered);
+    }
+
+    /// <summary>
+    /// Reduces the two request shapes to one list of accounts.
+    /// </summary>
+    /// <remarks>
+    /// A caller on the single-account contract supplies AccountNumber and no list; that account is
+    /// the default by definition, since it is the only one. A caller on the new contract supplies
+    /// the list and nominates the default itself.
+    /// </remarks>
+    private static List<RequestConnectionAccountInput> NormaliseAccounts(RequestConnectionInput input)
+    {
+        if (input.Accounts is { Count: > 0 })
+        {
+            return input.Accounts
+                .Where(a => !string.IsNullOrWhiteSpace(a.AccountNumber))
+                .Select(a => a with { AccountNumber = a.AccountNumber.Trim() })
+                .ToList();
+        }
+
+        if (string.IsNullOrWhiteSpace(input.AccountNumber))
+            return new List<RequestConnectionAccountInput>();
+
+        return new List<RequestConnectionAccountInput>
+        {
+            new(input.AccountNumber.Trim(), input.SpecialIdentifyingCode, DisplayName: null, IsDefault: true)
+        };
     }
 
     public async Task<ConnectionChangeResult> CancelConnectionAsync(

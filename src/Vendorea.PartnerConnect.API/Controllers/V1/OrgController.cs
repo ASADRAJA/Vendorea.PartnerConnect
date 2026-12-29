@@ -304,16 +304,25 @@ public class OrgController : ControllerBase
                 request.Notes,
                 request.ConfirmationFields,
                 request.BusinessName,
-                request.ContactEmail),
+                request.ContactEmail,
+                request.Accounts?.Select(a => new RequestConnectionAccountInput(
+                    a.AccountNumber, a.SpecialIdentifyingCode, a.DisplayName, a.IsDefault)).ToList()),
             cancellationToken);
 
         if (!result.Success)
-            return BadRequest(new { error = result.Error });
+        {
+            // A validation failure names its reason so Merchant360 can show the dealer which rule
+            // they broke rather than a generic rejection.
+            return result.ErrorCode is null
+                ? BadRequest(new { error = result.Error })
+                : UnprocessableEntity(new { error = result.Error, code = result.ErrorCode });
+        }
 
-        _logger.LogInformation("Org {OrgId} requested connection {ConnectionId} for tenant {ExternalTenantId}",
-            org.Id, result.Connection!.Id, request.ExternalTenantId);
+        _logger.LogInformation(
+            "Org {OrgId} requested a connection with {AccountCount} account(s) for tenant {ExternalTenantId}",
+            org.Id, result.Accounts!.Count, request.ExternalTenantId);
 
-        return Ok(MapConnection(result.Connection));
+        return Ok(MapConnectionGroup(request.ExternalTenantId, request.TradingPartnerId, result.Accounts!));
     }
 
     /// <summary>Lists this org's connection requests and their statuses.</summary>
@@ -326,7 +335,29 @@ public class OrgController : ControllerBase
             return error!;
 
         var connections = await _connectionRepository.GetConnectionsAsync(org.Id, null, cancellationToken);
-        return Ok(connections.Select(MapConnection).ToList());
+
+        // Grouped by tenant and partner, which is what a "connection" means to a dealer: a flat
+        // list gives a four-account dealer four unrelated rows with no way to see they belong
+        // together or which is the default. This is how Merchant360 reconciles its account rows,
+        // so inactive accounts are included - the dealer's history, not just what is live.
+        var groups = connections
+            .GroupBy(c => (c.ExternalTenantId, c.TradingPartnerId))
+            .Select(g => new OrgConnectionGroupDto
+            {
+                ExternalTenantId = g.Key.ExternalTenantId,
+                TradingPartnerId = g.Key.TradingPartnerId,
+                PartnerName = g.First().TradingPartner?.Name,
+                Accounts = g
+                    .OrderByDescending(a => a.IsDefault)
+                    .ThenBy(a => a.AccountNumber, StringComparer.OrdinalIgnoreCase)
+                    .Select(MapAccount)
+                    .ToList()
+            })
+            .OrderBy(g => g.ExternalTenantId)
+            .ThenBy(g => g.TradingPartnerId)
+            .ToList();
+
+        return Ok(groups);
     }
 
     /// <summary>
@@ -1574,6 +1605,35 @@ public class OrgController : ControllerBase
     // PC approval provisions the tenant atomically with the Approved flip, so an approved connection
     // normally carries both ids. This guard is defense-in-depth: any approved-but-unprovisioned row
     // (legacy/mirrored data, or a race) is reported as pending — never approved/active with null ids.
+    /// <summary>
+    /// A dealer's accounts with one partner, as the org API reports them.
+    /// </summary>
+    /// <remarks>
+    /// Grouped rather than flat because a four-account dealer returning four unrelated rows gives
+    /// the caller no way to see that they belong together, nor which of them is the default.
+    /// PartnerConnectionId is the field that matters downstream: it is what Merchant360 sends on
+    /// an order and on a live price check to name the account.
+    /// </remarks>
+    private static OrgConnectionGroupDto MapConnectionGroup(
+        string externalTenantId, int tradingPartnerId, IReadOnlyList<TenantPartnerAccount> accounts)
+        => new()
+        {
+            ExternalTenantId = externalTenantId,
+            TradingPartnerId = tradingPartnerId,
+            PartnerName = accounts.FirstOrDefault()?.TradingPartner?.Name,
+            Accounts = accounts.Select(MapAccount).ToList()
+        };
+
+    private static OrgAccountDto MapAccount(TenantPartnerAccount a) => new()
+    {
+        PartnerConnectionId = a.Id,
+        AccountNumber = a.AccountNumber,
+        DisplayName = a.DisplayName,
+        IsDefault = a.IsDefault,
+        IsActive = a.IsActive,
+        ApprovalStatus = a.ApprovalStatus.ToString()
+    };
+
     private static OrgConnectionDto MapConnection(TenantPartnerAccount c)
     {
         var idsProvisioned = c.OrganizationId.HasValue && c.TenantId.HasValue;
@@ -1781,7 +1841,17 @@ public class OrgConnectionRequest
 {
     public int TradingPartnerId { get; set; }
     public string ExternalTenantId { get; set; } = string.Empty;
+    /// <summary>
+    /// The dealer's single account. Superseded by <see cref="Accounts"/>; kept so callers on the
+    /// older contract keep working and the two systems can deploy independently.
+    /// </summary>
     public string AccountNumber { get; set; } = string.Empty;
+
+    /// <summary>
+    /// The dealer's accounts with this partner, exactly one marked default. Supply this or
+    /// <see cref="AccountNumber"/>, not both - this wins when present.
+    /// </summary>
+    public List<OrgConnectionAccountRequest>? Accounts { get; set; }
 
     /// <summary>
     /// The dealer's business name. Optional for compatibility, but supply it: without one the tenant
@@ -1797,6 +1867,43 @@ public class OrgConnectionRequest
     public string? SpecialIdentifyingCode { get; set; }
     public string? Notes { get; set; }
     public Dictionary<string, string>? ConfirmationFields { get; set; }
+}
+
+/// <summary>One account on a connection request.</summary>
+public class OrgConnectionAccountRequest
+{
+    public string AccountNumber { get; set; } = string.Empty;
+
+    /// <summary>Partner-specific; for SPR also the web-service group code.</summary>
+    public string? SpecialIdentifyingCode { get; set; }
+
+    /// <summary>The dealer's own label. Strongly recommended - "0033822.01" says nothing.</summary>
+    public string? DisplayName { get; set; }
+
+    /// <summary>Whether the partner publishes the price file against this account.</summary>
+    public bool IsDefault { get; set; }
+}
+
+/// <summary>An account as PartnerConnect holds it, with the id used on orders and price checks.</summary>
+public class OrgAccountDto
+{
+    /// <summary>The id to send as PartnerConnectionId on orders and live price checks.</summary>
+    public int PartnerConnectionId { get; set; }
+
+    public string AccountNumber { get; set; } = string.Empty;
+    public string? DisplayName { get; set; }
+    public bool IsDefault { get; set; }
+    public bool IsActive { get; set; }
+    public string ApprovalStatus { get; set; } = string.Empty;
+}
+
+/// <summary>A dealer's accounts with one partner, which is what a "connection" means here.</summary>
+public class OrgConnectionGroupDto
+{
+    public string ExternalTenantId { get; set; } = string.Empty;
+    public int TradingPartnerId { get; set; }
+    public string? PartnerName { get; set; }
+    public List<OrgAccountDto> Accounts { get; set; } = new();
 }
 
 public class OrgConnectionDto

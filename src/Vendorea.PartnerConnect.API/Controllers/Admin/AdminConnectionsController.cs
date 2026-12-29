@@ -2,6 +2,8 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Vendorea.PartnerConnect.Application.Interfaces;
+using Vendorea.PartnerConnect.Application.Services;
+using Vendorea.PartnerConnect.Contracts.Interfaces;
 using Vendorea.PartnerConnect.Domain.Entities;
 
 namespace Vendorea.PartnerConnect.Api.Controllers.Admin;
@@ -19,6 +21,7 @@ public class AdminConnectionsController : ControllerBase
     private readonly ITradingPartnerRepository _partnerRepository;
     private readonly ITenantRepository _tenantRepository;
     private readonly ITenantConnectionService _connectionService;
+    private readonly IOutboxService _outbox;
     private readonly ILogger<AdminConnectionsController> _logger;
 
     public AdminConnectionsController(
@@ -27,6 +30,7 @@ public class AdminConnectionsController : ControllerBase
         ITradingPartnerRepository partnerRepository,
         ITenantRepository tenantRepository,
         ITenantConnectionService connectionService,
+        IOutboxService outbox,
         ILogger<AdminConnectionsController> logger)
     {
         _connectionRepository = connectionRepository;
@@ -34,6 +38,7 @@ public class AdminConnectionsController : ControllerBase
         _partnerRepository = partnerRepository;
         _tenantRepository = tenantRepository;
         _connectionService = connectionService;
+        _outbox = outbox;
         _logger = logger;
     }
 
@@ -192,25 +197,61 @@ public class AdminConnectionsController : ControllerBase
                 await _tenantRepository.UpdateAsync(tenant, cancellationToken);
         }
 
+        var previousStatus = connection.ApprovalStatus;
+
         connection.TenantId = tenant.Id;
         connection.ApprovalStatus = ConnectionApprovalStatus.Approved;
         connection.IsActive = true;
 
-        // The first approved account for a tenant and partner becomes its default - the account
-        // the price file is published against, and the one live pricing is quoted on. Without
-        // this a newly approved connection would have no default at all, and the web-service
-        // resolver refuses to guess which account to price against.
+        // Which account becomes the default - the one the price file is published against, and the
+        // one live pricing is quoted on. Without a default the web-service resolver refuses to
+        // guess, so a newly approved connection must end up with one.
         //
-        // Only when there is none: a later account must not quietly take over from the one a
-        // dealer's storefront prices already come from.
+        // The dealer's nomination wins. It rides on the pending row's IsDefault, which is
+        // unconstrained there because the unique index is filtered on "TenantId IS NOT NULL".
+        // Without honouring it, whichever row an admin happened to approve first would become the
+        // default, and a dealer's storefront prices would come from an account they did not choose.
         var existingDefault = await _connectionRepository.GetDefaultAccountAsync(
             tenant.Id, connection.TradingPartnerId, cancellationToken);
-        if (existingDefault is null)
+
+        if (existingDefault is not null && existingDefault.Id != connection.Id)
         {
-            connection.IsDefault = true;
+            // Already settled. A later account never takes over from the one a storefront's
+            // prices already come from, even if it was nominated.
+            connection.IsDefault = false;
+        }
+        else if (connection.IsDefault)
+        {
             _logger.LogInformation(
-                "Account {AccountId} ({AccountNumber}) is the default for tenant {TenantId} partner {PartnerId}",
+                "Account {AccountId} ({AccountNumber}) is the nominated default for tenant {TenantId} partner {PartnerId}",
                 connection.Id, connection.AccountNumber, tenant.Id, connection.TradingPartnerId);
+        }
+        else
+        {
+            // Not nominated and no default yet. If a sibling request nominated one, leave the
+            // place open for it rather than taking it: approving .01 before .00 must not make
+            // .01 the account the dealer prices from.
+            var siblings = await _connectionRepository.GetConnectionsAsync(
+                connection.OrganizationId!.Value, ConnectionApprovalStatus.Pending, cancellationToken);
+            var nominatedElsewhere = siblings.Any(c =>
+                c.Id != connection.Id
+                && c.TradingPartnerId == connection.TradingPartnerId
+                && string.Equals(c.ExternalTenantId, connection.ExternalTenantId, StringComparison.OrdinalIgnoreCase)
+                && c.IsDefault);
+
+            if (!nominatedElsewhere)
+            {
+                connection.IsDefault = true;
+                _logger.LogInformation(
+                    "Account {AccountId} ({AccountNumber}) is the default for tenant {TenantId} partner {PartnerId} (none nominated)",
+                    connection.Id, connection.AccountNumber, tenant.Id, connection.TradingPartnerId);
+            }
+            else
+            {
+                _logger.LogInformation(
+                    "Account {AccountId} ({AccountNumber}) approved without default; tenant {TenantId} has a nominated default still pending",
+                    connection.Id, connection.AccountNumber, tenant.Id);
+            }
         }
 
         connection.VerifiedAt = DateTime.UtcNow;
@@ -219,7 +260,85 @@ public class AdminConnectionsController : ControllerBase
         await _connectionRepository.UpdateAsync(connection, cancellationToken);
 
         _logger.LogInformation("Approved connection {ConnectionId} -> tenant {TenantId}", id, tenant.Id);
+
+        await NotifyMerchant360Async(connection, tenant, previousStatus, cancellationToken);
+
         return NoContent();
+    }
+
+    /// <summary>
+    /// Tells Merchant360 that a connection changed, carrying the account it affects.
+    /// </summary>
+    /// <remarks>
+    /// Staged on the outbox, never called inline. An approval that failed because Merchant360 was
+    /// briefly unreachable would be an approval an admin has to repeat, and the notification would
+    /// be lost rather than retried.
+    ///
+    /// The account's id is the point of the message: it is what Merchant360 sends as
+    /// PartnerConnectionId on orders and live price checks, and short of polling the connection
+    /// feed there is no other way for it to learn one.
+    ///
+    /// Only the changed account is carried, not the tenant's whole set - approving one addition is
+    /// not a change to the others.
+    /// </remarks>
+    private async Task NotifyMerchant360Async(
+        TenantPartnerAccount connection,
+        Tenant tenant,
+        ConnectionApprovalStatus previousStatus,
+        CancellationToken cancellationToken)
+    {
+        // Merchant360 identifies the merchant by its own id, which we hold as the tenant's
+        // ExternalId. Without a numeric one there is nobody to tell.
+        if (!int.TryParse(tenant.ExternalId, out var merchantId))
+        {
+            _logger.LogWarning(
+                "Tenant {TenantId} has no numeric ExternalId; not notifying Merchant360 of connection {ConnectionId}",
+                tenant.Id, connection.Id);
+            return;
+        }
+
+        var partner = await _partnerRepository.GetByIdAsync(connection.TradingPartnerId, cancellationToken);
+
+        try
+        {
+            await _outbox.EnqueueAsync(
+                Merchant360OutboxMessageTypes.SubscriptionStatus,
+                new Merchant360SubscriptionStatusOutboxPayload
+                {
+                    Request = new SubscriptionStatusChangedDto
+                    {
+                        TenantId = merchantId,
+                        TradingPartnerId = connection.TradingPartnerId,
+                        TradingPartnerCode = partner?.Code ?? string.Empty,
+                        AccountNumber = connection.AccountNumber,
+                        PreviousStatus = previousStatus.ToString(),
+                        NewStatus = connection.ApprovalStatus.ToString(),
+                        ChangedAt = DateTime.UtcNow,
+                        ChangedBy = User?.Identity?.Name ?? "admin",
+                        Accounts =
+                        {
+                            new SubscriptionAccountDto
+                            {
+                                PartnerConnectionId = connection.Id,
+                                AccountNumber = connection.AccountNumber,
+                                DisplayName = connection.DisplayName,
+                                IsDefault = connection.IsDefault,
+                                IsActive = connection.IsActive,
+                                ApprovalStatus = connection.ApprovalStatus.ToString()
+                            }
+                        }
+                    }
+                },
+                correlationId: connection.Id.ToString(),
+                cancellationToken: cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            // Never fails the decision an admin just made. The connection is approved either way;
+            // Merchant360 reconciles from the connection feed if this never lands.
+            _logger.LogError(ex,
+                "Could not queue the Merchant360 notification for connection {ConnectionId}", connection.Id);
+        }
     }
 
     /// <summary>Denies a pending connection.</summary>
