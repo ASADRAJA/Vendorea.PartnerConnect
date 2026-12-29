@@ -312,4 +312,48 @@ public class MultiAccountConnectionRequestTests
         row.IsActive.Should().BeFalse();
         result.Reactivated.Should().BeEmpty();
     }
+
+    // ---- An operator's suspension outranks the merchant's submitted set ----
+
+    [Fact]
+    public async Task A_refresh_does_not_revive_an_operator_suspended_account()
+    {
+        // Otherwise a suspension would last only until the dealer's next unrelated account change.
+        var suspended = Existing("0033822.01", ConnectionApprovalStatus.Approved);
+        suspended.OperatorSuspendedAt = new DateTime(2026, 12, 29, 23, 0, 0, DateTimeKind.Utc);
+        suspended.OperatorSuspendedBy = "operator@vendorea.com";
+        Existing("0033822.00", ConnectionApprovalStatus.Approved, isActive: true, id: 11);
+
+        var result = await _service.RefreshAccountsAsync(
+            OrgId, ExternalTenantId, PartnerId,
+            new[]
+            {
+                new RequestConnectionAccountInput("0033822.00", IsDefault: true),
+                new RequestConnectionAccountInput("0033822.01", IsDefault: false)
+            });
+
+        result.Success.Should().BeTrue("the refresh still succeeds; only this account is held back");
+        suspended.IsActive.Should().BeFalse();
+        suspended.IsOperatorSuspended.Should().BeTrue();
+        result.Reactivated.Should().BeEmpty();
+        result.Unchanged.Should().Contain(a => a.AccountNumber == "0033822.01");
+    }
+
+    [Fact]
+    public async Task A_refresh_that_omits_an_operator_suspended_account_leaves_it_alone()
+    {
+        // It is already out of service by an operator's decision. Counting it as newly disabled by
+        // the merchant would misreport what the refresh did and overwrite who switched it off.
+        var suspended = Existing("0033822.01", ConnectionApprovalStatus.Approved);
+        suspended.OperatorSuspendedAt = new DateTime(2026, 12, 29, 23, 0, 0, DateTimeKind.Utc);
+        Existing("0033822.00", ConnectionApprovalStatus.Approved, isActive: true, id: 11);
+
+        var result = await _service.RefreshAccountsAsync(
+            OrgId, ExternalTenantId, PartnerId,
+            new[] { new RequestConnectionAccountInput("0033822.00", IsDefault: true) });
+
+        result.Success.Should().BeTrue();
+        result.Disabled.Should().BeEmpty();
+        suspended.IsOperatorSuspended.Should().BeTrue();
+    }
 }

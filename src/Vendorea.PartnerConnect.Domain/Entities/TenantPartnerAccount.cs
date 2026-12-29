@@ -115,6 +115,27 @@ public class TenantPartnerAccount
     public bool IsDefault { get; set; }
 
     /// <summary>
+    /// When a PartnerConnect operator suspended this account, or null if they have not.
+    /// </summary>
+    /// <remarks>
+    /// Discriminates an operator suspension from a merchant one. Both leave the row
+    /// <c>Approved</c> with <c>IsActive = false</c>, but a refresh must restore the account the
+    /// merchant omitted and must NOT restore one an operator suspended - a routine account change
+    /// cannot quietly resume trading that PartnerConnect stopped, which is the whole point of
+    /// being able to stop it.
+    /// </remarks>
+    public DateTime? OperatorSuspendedAt { get; set; }
+
+    /// <summary>Who suspended it (admin identity), for the audit trail.</summary>
+    public string? OperatorSuspendedBy { get; set; }
+
+    /// <summary>Why it was suspended — shown to operators, not to the merchant.</summary>
+    public string? OperatorSuspendReason { get; set; }
+
+    /// <summary>True while a PartnerConnect operator has this account suspended.</summary>
+    public bool IsOperatorSuspended => OperatorSuspendedAt is not null;
+
+    /// <summary>
     /// Partner-specific credentials or configuration as JSON.
     /// </summary>
     public string? CredentialsJson { get; set; }

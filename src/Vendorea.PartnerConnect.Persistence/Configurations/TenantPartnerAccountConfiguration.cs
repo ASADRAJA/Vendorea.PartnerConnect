@@ -34,6 +34,15 @@ public class TenantPartnerAccountConfiguration : IEntityTypeConfiguration<Tenant
         builder.Property(e => e.DecisionReason)
             .HasMaxLength(1000);
 
+        builder.Property(e => e.OperatorSuspendedBy)
+            .HasMaxLength(256);
+
+        builder.Property(e => e.OperatorSuspendReason)
+            .HasMaxLength(1000);
+
+        // Computed from OperatorSuspendedAt; never stored.
+        builder.Ignore(e => e.IsOperatorSuspended);
+
         builder.Property(e => e.ContactFirstName)
             .HasMaxLength(100);
 

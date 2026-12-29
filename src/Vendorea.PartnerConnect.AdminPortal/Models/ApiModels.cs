@@ -655,6 +655,28 @@ public class TenantConnectionDto
     public Dictionary<string, string> ConfirmationFields { get; set; } = new();
     public string ApprovalStatus { get; set; } = string.Empty;
     public string? DecisionReason { get; set; }
+
+    /// <summary>Whether PartnerConnect will trade on this account right now.</summary>
+    public bool IsActive { get; set; }
+
+    /// <summary>
+    /// True while a PartnerConnect operator has it suspended, as opposed to the merchant having
+    /// omitted it from an account refresh. Only an operator-suspended account can be re-enabled
+    /// here; a merchant-disabled one comes back when they resubmit it.
+    /// </summary>
+    public bool IsOperatorSuspended { get; set; }
+    public DateTime? OperatorSuspendedAt { get; set; }
+    public string? OperatorSuspendedBy { get; set; }
+    public string? OperatorSuspendReason { get; set; }
+
+    /// <summary>What an operator sees in the grid: Approved covers active and suspended alike.</summary>
+    public string DisplayStatus => ApprovalStatus switch
+    {
+        "Approved" when IsOperatorSuspended => "Suspended",
+        "Approved" when !IsActive => "Inactive",
+        _ => ApprovalStatus
+    };
+
     public DateTime CreatedAt { get; set; }
     public DateTime? DecidedAt { get; set; }
 }

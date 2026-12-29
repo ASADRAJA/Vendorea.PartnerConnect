@@ -8455,6 +8455,17 @@ namespace Vendorea.PartnerConnect.Persistence.Migrations
                         .HasMaxLength(2000)
                         .HasColumnType("character varying(2000)");
 
+                    b.Property<string>("OperatorSuspendReason")
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)");
+
+                    b.Property<DateTime?>("OperatorSuspendedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("OperatorSuspendedBy")
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
                     b.Property<int?>("OrganizationId")
                         .HasColumnType("integer");
 

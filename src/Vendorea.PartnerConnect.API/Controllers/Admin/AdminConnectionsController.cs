@@ -294,6 +294,130 @@ public class AdminConnectionsController : ControllerBase
     }
 
     /// <summary>
+    /// Suspends an approved, active account: PartnerConnect stops trading on it until an operator
+    /// re-enables it. The dealer cannot undo this and neither can a Merchant360 account refresh.
+    /// </summary>
+    /// <remarks>
+    /// Suspension is not a denial. "Denied" means a request was refused; this account was live and
+    /// has been switched off, so the row stays <c>Approved</c> and only IsActive is cleared - which
+    /// MapStatus already renders as "Suspended" to the merchant. OperatorSuspendedAt is what
+    /// separates it from an account the MERCHANT disabled by omitting it from a refresh: that one
+    /// comes back when they resubmit it, this one does not.
+    /// </remarks>
+    [HttpPost("{id:int}/suspend")]
+    public async Task<IActionResult> SuspendConnection(
+        int id, [FromBody] SuspendConnectionRequest? request, CancellationToken cancellationToken)
+    {
+        var connection = await _connectionRepository.GetByIdAsync(id, cancellationToken);
+        if (connection is null)
+            return NotFound();
+
+        if (connection.ApprovalStatus != ConnectionApprovalStatus.Approved || !connection.IsActive)
+            return Conflict(new { error = "Only an approved, active account can be suspended" });
+
+        // Suspending the account a storefront prices from would silently cost the dealer their
+        // stock and price checks for this partner: the resolver looks for the default and returns
+        // NoDefaultAccount when there is none, even with live siblings. So the default only moves
+        // where an operator says where it moves to.
+        if (connection.IsDefault && connection.TenantId is not null)
+        {
+            var siblings = await _connectionRepository.GetByTenantIdAsync(
+                connection.TenantId.Value, cancellationToken);
+            var candidates = siblings
+                .Where(c => c.Id != connection.Id
+                    && c.TradingPartnerId == connection.TradingPartnerId
+                    && c.ApprovalStatus == ConnectionApprovalStatus.Approved
+                    && c.IsActive)
+                .ToList();
+
+            if (candidates.Count > 0)
+            {
+                var replacement = candidates.FirstOrDefault(c => c.Id == request?.ReplacementAccountId);
+                if (replacement is null)
+                {
+                    return Conflict(new
+                    {
+                        error = "This is the default account. Nominate a replacement to suspend it.",
+                        code = "REPLACEMENT_REQUIRED",
+                        candidates = candidates
+                            .OrderBy(c => c.AccountNumber, StringComparer.OrdinalIgnoreCase)
+                            .Select(c => new { c.Id, c.AccountNumber, c.DisplayName })
+                    });
+                }
+
+                // Release before claiming. UX_TenantPartnerAccounts_OneDefaultPerPartner permits one
+                // default per tenant and partner, so setting the replacement first would collide.
+                connection.IsDefault = false;
+                await _connectionRepository.UpdateAsync(connection, cancellationToken);
+
+                replacement.IsDefault = true;
+                await _connectionRepository.UpdateAsync(replacement, cancellationToken);
+
+                _logger.LogInformation(
+                    "Default moved from account {FromId} ({FromNumber}) to {ToId} ({ToNumber}) for tenant {TenantId}",
+                    connection.Id, connection.AccountNumber, replacement.Id, replacement.AccountNumber,
+                    connection.TenantId);
+            }
+            else
+            {
+                // The only account they have. There is nothing to reprice to, so suspending it is
+                // allowed - it leaves the dealer with no connection to this partner at all, which
+                // is exactly what an operator asking for this means.
+                connection.IsDefault = false;
+            }
+        }
+
+        var previousStatus = connection.ApprovalStatus;
+        connection.IsActive = false;
+        connection.IsDefault = false;
+        connection.OperatorSuspendedAt = DateTime.UtcNow;
+        connection.OperatorSuspendedBy = User?.Identity?.Name ?? "admin";
+        connection.OperatorSuspendReason = request?.Reason;
+        await _connectionRepository.UpdateAsync(connection, cancellationToken);
+
+        _logger.LogInformation(
+            "Suspended connection {ConnectionId} ({AccountNumber}) by {By}: {Reason}",
+            id, connection.AccountNumber, connection.OperatorSuspendedBy,
+            string.IsNullOrWhiteSpace(request?.Reason) ? "(no reason given)" : request!.Reason);
+
+        await _notifier.NotifyAsync(connection, previousStatus, User?.Identity?.Name, cancellationToken);
+
+        return NoContent();
+    }
+
+    /// <summary>Re-enables an account an operator had suspended.</summary>
+    /// <remarks>
+    /// The default is deliberately not restored. It may have moved to another account while this
+    /// one was suspended, and a storefront's prices must not change hands without someone saying so.
+    /// </remarks>
+    [HttpPost("{id:int}/enable")]
+    public async Task<IActionResult> EnableConnection(
+        int id, [FromBody] DecisionRequest? request, CancellationToken cancellationToken)
+    {
+        var connection = await _connectionRepository.GetByIdAsync(id, cancellationToken);
+        if (connection is null)
+            return NotFound();
+
+        if (!connection.IsOperatorSuspended)
+            return Conflict(new { error = "This account is not suspended by an operator" });
+
+        var previousStatus = connection.ApprovalStatus;
+        connection.ApprovalStatus = ConnectionApprovalStatus.Approved;
+        connection.IsActive = true;
+        connection.OperatorSuspendedAt = null;
+        connection.OperatorSuspendedBy = null;
+        connection.OperatorSuspendReason = null;
+        await _connectionRepository.UpdateAsync(connection, cancellationToken);
+
+        _logger.LogInformation("Enabled connection {ConnectionId} ({AccountNumber}) by {By}",
+            id, connection.AccountNumber, User?.Identity?.Name ?? "admin");
+
+        await _notifier.NotifyAsync(connection, previousStatus, User?.Identity?.Name, cancellationToken);
+
+        return NoContent();
+    }
+
+    /// <summary>
     /// The tenant's display name: the business name when the requesting system sent one, otherwise
     /// the contact, otherwise the external id.
     /// </summary>
@@ -358,6 +482,11 @@ public class AdminConnectionsController : ControllerBase
             ConfirmationFields = fields ?? new Dictionary<string, string>(),
             ApprovalStatus = c.ApprovalStatus.ToString(),
             DecisionReason = c.DecisionReason,
+            IsActive = c.IsActive,
+            IsOperatorSuspended = c.IsOperatorSuspended,
+            OperatorSuspendedAt = c.OperatorSuspendedAt,
+            OperatorSuspendedBy = c.OperatorSuspendedBy,
+            OperatorSuspendReason = c.OperatorSuspendReason,
             CreatedAt = c.CreatedAt,
             DecidedAt = c.DecidedAt
         };
@@ -367,6 +496,13 @@ public class AdminConnectionsController : ControllerBase
 public class ConnectionDto
 {
     public int Id { get; set; }
+    /// <summary>Whether PartnerConnect will trade on this account right now.</summary>
+    public bool IsActive { get; set; }
+    /// <summary>True while an operator has it suspended, as opposed to the merchant.</summary>
+    public bool IsOperatorSuspended { get; set; }
+    public DateTime? OperatorSuspendedAt { get; set; }
+    public string? OperatorSuspendedBy { get; set; }
+    public string? OperatorSuspendReason { get; set; }
     public int OrganizationId { get; set; }
     public string? OrganizationName { get; set; }
     public int TradingPartnerId { get; set; }
@@ -425,4 +561,18 @@ public class CreateConnectionRequest
 public class DecisionRequest
 {
     public string? Reason { get; set; }
+}
+
+/// <summary>Body for suspending an account.</summary>
+public class SuspendConnectionRequest
+{
+    /// <summary>Why it is being suspended. Recorded for operators; not shown to the merchant.</summary>
+    public string? Reason { get; set; }
+
+    /// <summary>
+    /// The account that becomes the default when the one being suspended currently holds it.
+    /// Required in that case whenever the dealer has another active account with the partner;
+    /// omitting it returns 409 with the candidates rather than leaving them with no default.
+    /// </summary>
+    public int? ReplacementAccountId { get; set; }
 }

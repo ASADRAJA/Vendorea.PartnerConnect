@@ -203,6 +203,8 @@ public class TenantConnectionService : ITenantConnectionService
         {
             if (wanted.ContainsKey(account.AccountNumber) || !account.IsActive)
                 continue;
+            if (account.IsOperatorSuspended)
+                continue; // already out of service by an operator's decision, not the merchant's
             if (account.ApprovalStatus == ConnectionApprovalStatus.Cancelled)
                 continue;
 
@@ -252,6 +254,20 @@ public class TenantConnectionService : ITenantConnectionService
             }
 
             var changed = false;
+
+            if (match.IsOperatorSuspended)
+            {
+                // An operator stopped trading on this account. A routine refresh from the merchant
+                // does not resume it - if it did, the suspension would last only until the dealer's
+                // next unrelated account change. Reported as unchanged so the refresh still
+                // succeeds, and logged so an operator can see the dealer is asking for it back.
+                _logger.LogInformation(
+                    "Account {AccountId} ({AccountNumber}) stayed suspended by {By}: submitted again " +
+                    "in a refresh for tenant {ExternalTenantId}",
+                    match.Id, match.AccountNumber, match.OperatorSuspendedBy, externalTenantId);
+                unchanged.Add(match);
+                continue;
+            }
 
             // Reactivating the ORIGINAL row rather than creating a second one. Its id is what the
             // caller sends when placing an order, and historic orders point at it; a new row would

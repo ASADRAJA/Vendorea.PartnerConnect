@@ -1047,6 +1047,58 @@ public class ApiClient
         }
     }
 
+    /// <summary>
+    /// Suspends an account. When it is the dealer's default and they have other active accounts,
+    /// the API refuses with 409 and the candidates it will accept as a replacement - surfaced here
+    /// rather than reduced to a bare false, because the operator has to choose one.
+    /// </summary>
+    public async Task<SuspendConnectionResult> SuspendConnectionAsync(
+        int id, string? reason, int? replacementAccountId = null)
+    {
+        try
+        {
+            var response = await _httpClient.PostAsJsonAsync(
+                $"/api/admin/connections/{id}/suspend",
+                new { Reason = reason, ReplacementAccountId = replacementAccountId });
+
+            if (response.IsSuccessStatusCode)
+                return new SuspendConnectionResult(true, false, Array.Empty<DefaultCandidate>(), null);
+
+            if (response.StatusCode == System.Net.HttpStatusCode.Conflict)
+            {
+                var conflict = await response.Content.ReadFromJsonAsync<SuspendConflict>();
+                if (conflict?.Code == "REPLACEMENT_REQUIRED")
+                    return new SuspendConnectionResult(
+                        false, true, conflict.Candidates ?? new List<DefaultCandidate>(), conflict.Error);
+
+                return new SuspendConnectionResult(false, false, Array.Empty<DefaultCandidate>(), conflict?.Error);
+            }
+
+            return new SuspendConnectionResult(
+                false, false, Array.Empty<DefaultCandidate>(), $"Request failed ({(int)response.StatusCode})");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to suspend connection {Id}", id);
+            return new SuspendConnectionResult(false, false, Array.Empty<DefaultCandidate>(), ex.Message);
+        }
+    }
+
+    public async Task<bool> EnableConnectionAsync(int id)
+    {
+        try
+        {
+            var response = await _httpClient.PostAsJsonAsync(
+                $"/api/admin/connections/{id}/enable", new { });
+            return response.IsSuccessStatusCode;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to enable connection {Id}", id);
+            return false;
+        }
+    }
+
     // Tenant endpoints
     public async Task<TenantListResult> GetTenantsAsync(int? organizationId = null, string? status = null)
     {
@@ -1678,3 +1730,15 @@ public class MarketplaceOrderHistoryEntry
     public DateTime RecordedAt { get; set; }
     public string? Source { get; set; }
 }
+
+/// <summary>Outcome of a suspend attempt, including the replacement the API will accept.</summary>
+public record SuspendConnectionResult(
+    bool Success,
+    bool ReplacementRequired,
+    IReadOnlyList<DefaultCandidate> Candidates,
+    string? Error);
+
+/// <summary>An active sibling account that may take over as the dealer's default.</summary>
+public record DefaultCandidate(int Id, string AccountNumber, string? DisplayName);
+
+internal record SuspendConflict(string? Error, string? Code, List<DefaultCandidate>? Candidates);
