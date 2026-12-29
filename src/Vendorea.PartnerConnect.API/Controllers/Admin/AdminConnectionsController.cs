@@ -21,7 +21,7 @@ public class AdminConnectionsController : ControllerBase
     private readonly ITradingPartnerRepository _partnerRepository;
     private readonly ITenantRepository _tenantRepository;
     private readonly ITenantConnectionService _connectionService;
-    private readonly IOutboxService _outbox;
+    private readonly IConnectionChangeNotifier _notifier;
     private readonly ILogger<AdminConnectionsController> _logger;
 
     public AdminConnectionsController(
@@ -30,7 +30,7 @@ public class AdminConnectionsController : ControllerBase
         ITradingPartnerRepository partnerRepository,
         ITenantRepository tenantRepository,
         ITenantConnectionService connectionService,
-        IOutboxService outbox,
+        IConnectionChangeNotifier notifier,
         ILogger<AdminConnectionsController> logger)
     {
         _connectionRepository = connectionRepository;
@@ -38,7 +38,7 @@ public class AdminConnectionsController : ControllerBase
         _partnerRepository = partnerRepository;
         _tenantRepository = tenantRepository;
         _connectionService = connectionService;
-        _outbox = outbox;
+        _notifier = notifier;
         _logger = logger;
     }
 
@@ -261,84 +261,9 @@ public class AdminConnectionsController : ControllerBase
 
         _logger.LogInformation("Approved connection {ConnectionId} -> tenant {TenantId}", id, tenant.Id);
 
-        await NotifyMerchant360Async(connection, tenant, previousStatus, cancellationToken);
+        await _notifier.NotifyAsync(connection, previousStatus, User?.Identity?.Name, cancellationToken);
 
         return NoContent();
-    }
-
-    /// <summary>
-    /// Tells Merchant360 that a connection changed, carrying the account it affects.
-    /// </summary>
-    /// <remarks>
-    /// Staged on the outbox, never called inline. An approval that failed because Merchant360 was
-    /// briefly unreachable would be an approval an admin has to repeat, and the notification would
-    /// be lost rather than retried.
-    ///
-    /// The account's id is the point of the message: it is what Merchant360 sends as
-    /// PartnerConnectionId on orders and live price checks, and short of polling the connection
-    /// feed there is no other way for it to learn one.
-    ///
-    /// Only the changed account is carried, not the tenant's whole set - approving one addition is
-    /// not a change to the others.
-    /// </remarks>
-    private async Task NotifyMerchant360Async(
-        TenantPartnerAccount connection,
-        Tenant tenant,
-        ConnectionApprovalStatus previousStatus,
-        CancellationToken cancellationToken)
-    {
-        // Merchant360 identifies the merchant by its own id, which we hold as the tenant's
-        // ExternalId. Without a numeric one there is nobody to tell.
-        if (!int.TryParse(tenant.ExternalId, out var merchantId))
-        {
-            _logger.LogWarning(
-                "Tenant {TenantId} has no numeric ExternalId; not notifying Merchant360 of connection {ConnectionId}",
-                tenant.Id, connection.Id);
-            return;
-        }
-
-        var partner = await _partnerRepository.GetByIdAsync(connection.TradingPartnerId, cancellationToken);
-
-        try
-        {
-            await _outbox.EnqueueAsync(
-                Merchant360OutboxMessageTypes.SubscriptionStatus,
-                new Merchant360SubscriptionStatusOutboxPayload
-                {
-                    Request = new SubscriptionStatusChangedDto
-                    {
-                        TenantId = merchantId,
-                        TradingPartnerId = connection.TradingPartnerId,
-                        TradingPartnerCode = partner?.Code ?? string.Empty,
-                        AccountNumber = connection.AccountNumber,
-                        PreviousStatus = previousStatus.ToString(),
-                        NewStatus = connection.ApprovalStatus.ToString(),
-                        ChangedAt = DateTime.UtcNow,
-                        ChangedBy = User?.Identity?.Name ?? "admin",
-                        Accounts =
-                        {
-                            new SubscriptionAccountDto
-                            {
-                                PartnerConnectionId = connection.Id,
-                                AccountNumber = connection.AccountNumber,
-                                DisplayName = connection.DisplayName,
-                                IsDefault = connection.IsDefault,
-                                IsActive = connection.IsActive,
-                                ApprovalStatus = connection.ApprovalStatus.ToString()
-                            }
-                        }
-                    }
-                },
-                correlationId: connection.Id.ToString(),
-                cancellationToken: cancellationToken);
-        }
-        catch (Exception ex)
-        {
-            // Never fails the decision an admin just made. The connection is approved either way;
-            // Merchant360 reconciles from the connection feed if this never lands.
-            _logger.LogError(ex,
-                "Could not queue the Merchant360 notification for connection {ConnectionId}", connection.Id);
-        }
     }
 
     /// <summary>Denies a pending connection.</summary>
@@ -349,6 +274,7 @@ public class AdminConnectionsController : ControllerBase
         if (connection is null)
             return NotFound();
 
+        var previousStatus = connection.ApprovalStatus;
         connection.ApprovalStatus = ConnectionApprovalStatus.Denied;
         connection.IsActive = false;
         connection.DecidedAt = DateTime.UtcNow;
@@ -356,6 +282,10 @@ public class AdminConnectionsController : ControllerBase
         await _connectionRepository.UpdateAsync(connection, cancellationToken);
 
         _logger.LogInformation("Denied connection {ConnectionId}", id);
+
+        // A denial is a decision the dealer is waiting on, and one Merchant360 cannot discover.
+        await _notifier.NotifyAsync(connection, previousStatus, User?.Identity?.Name, cancellationToken);
+
         return NoContent();
     }
 

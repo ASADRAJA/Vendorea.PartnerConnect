@@ -60,6 +60,7 @@ public static class ServiceCollectionExtensions
         // Multi-Tenant and Order Services
         services.AddScoped<ITenantManagementService, TenantManagementService>();
         services.AddScoped<IOrderService, OrderService>();
+        services.AddScoped<IConnectionChangeNotifier, ConnectionChangeNotifier>();
         services.AddScoped<IOrderAutoProcessingService, OrderAutoProcessingService>();
 
         // Integration Order Intake Services

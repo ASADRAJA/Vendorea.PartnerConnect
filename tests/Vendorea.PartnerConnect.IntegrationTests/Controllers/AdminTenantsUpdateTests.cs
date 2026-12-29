@@ -33,6 +33,7 @@ public class AdminTenantsUpdateTests
         new Mock<IOrganizationRepository>().Object,
         new Mock<ITenantPartnerAccountRepository>().Object,
         new Mock<ITradingPartnerRepository>().Object,
+        new Mock<IConnectionChangeNotifier>().Object,
         NullLogger<AdminTenantsController>.Instance);
 
     private Tenant Existing(OrderProcessingMode mode, string? externalId = "7001")
