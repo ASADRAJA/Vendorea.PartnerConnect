@@ -167,12 +167,14 @@ public interface ITenantConnectionService
     /// and PartnerConnect's trading-partner id. Idempotent if already cancelled.
     /// </summary>
     Task<ConnectionChangeResult> CancelConnectionAsync(
-        int organizationId, string externalTenantId, int tradingPartnerId, CancellationToken cancellationToken = default);
+        int organizationId, string externalTenantId, int tradingPartnerId,
+        CancellationToken cancellationToken = default, string? accountNumber = null);
 
     /// <summary>
     /// Unsubscribes (disables) an <c>Approved</c> connection on the merchant's behalf — orders and
     /// live web services are gated off immediately. Idempotent if already unsubscribed.
     /// </summary>
     Task<ConnectionChangeResult> UnsubscribeConnectionAsync(
-        int organizationId, string externalTenantId, int tradingPartnerId, CancellationToken cancellationToken = default);
+        int organizationId, string externalTenantId, int tradingPartnerId,
+        CancellationToken cancellationToken = default, string? accountNumber = null);
 }

@@ -563,6 +563,12 @@ public class OrgController : ControllerBase
     {
         connection.ApprovalStatus = status;
         connection.IsActive = false;
+        // Surrendering the default is not optional. UX_TenantPartnerAccounts_OneDefaultPerPartner
+        // is filtered on IsDefault AND TenantId IS NOT NULL with no regard for approval status, so
+        // a disconnected row that keeps IsDefault holds that tenant's only default slot and every
+        // later nomination fails on a duplicate key - leaving the dealer permanently unable to
+        // have a default for this partner.
+        connection.IsDefault = false;
         connection.DecidedAt = DateTime.UtcNow;
         return true;
     }

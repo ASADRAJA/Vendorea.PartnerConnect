@@ -64,8 +64,17 @@ public class TenantConnectionService : ITenantConnectionService
         // several accounts needs.
         var existing = await FindConnectionsAsync(
             organizationId, input.ExternalTenantId, input.TradingPartnerId, cancellationToken);
+        // Cancelled and Unsubscribed rows do not reserve their account number. Both are the
+        // merchant's own doing - a withdrawn request and an account they switched off - so a
+        // dealer who changes their mind must be able to ask again. Denied still blocks: that was
+        // an operator's refusal, and a resubmission must not quietly overturn it.
+        var terminalByMerchant = new[]
+        {
+            ConnectionApprovalStatus.Cancelled,
+            ConnectionApprovalStatus.Unsubscribed
+        };
         var existingNumbers = existing
-            .Where(c => c.ApprovalStatus != ConnectionApprovalStatus.Cancelled)
+            .Where(c => !terminalByMerchant.Contains(c.ApprovalStatus))
             .Select(c => c.AccountNumber)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
@@ -247,14 +256,24 @@ public class TenantConnectionService : ITenantConnectionService
             // Reactivating the ORIGINAL row rather than creating a second one. Its id is what the
             // caller sends when placing an order, and historic orders point at it; a new row would
             // orphan that history - and the unique index would refuse it anyway.
-            if (!match.IsActive && match.ApprovalStatus == ConnectionApprovalStatus.Approved)
+            // Unsubscribed counts as reactivatable alongside Approved. The operator already
+            // verified this account with the partner and the dealer only ever turned it off
+            // themselves, so resubmitting it is the same round-trip as omitting and restoring -
+            // it does not need approving a second time. Denied is deliberately absent: an
+            // operator's refusal is not undone by the dealer resubmitting the account.
+            if (!match.IsActive
+                && (match.ApprovalStatus == ConnectionApprovalStatus.Approved
+                    || match.ApprovalStatus == ConnectionApprovalStatus.Unsubscribed))
             {
+                var wasUnsubscribed = match.ApprovalStatus == ConnectionApprovalStatus.Unsubscribed;
+                match.ApprovalStatus = ConnectionApprovalStatus.Approved;
                 match.IsActive = true;
                 changed = true;
                 reactivated.Add(match);
                 _logger.LogInformation(
-                    "Account {AccountId} ({AccountNumber}) reactivated for tenant {ExternalTenantId}",
-                    match.Id, match.AccountNumber, externalTenantId);
+                    "Account {AccountId} ({AccountNumber}) reactivated for tenant {ExternalTenantId}{FromUnsubscribed}",
+                    match.Id, match.AccountNumber, externalTenantId,
+                    wasUnsubscribed ? " (was unsubscribed)" : string.Empty);
             }
 
             if (!string.IsNullOrWhiteSpace(want.DisplayName) && match.DisplayName != want.DisplayName)
@@ -325,13 +344,37 @@ public class TenantConnectionService : ITenantConnectionService
     }
 
     public async Task<ConnectionChangeResult> CancelConnectionAsync(
-        int organizationId, string externalTenantId, int tradingPartnerId, CancellationToken cancellationToken = default)
+        int organizationId, string externalTenantId, int tradingPartnerId,
+        CancellationToken cancellationToken = default, string? accountNumber = null)
     {
         var matches = await FindConnectionsAsync(organizationId, externalTenantId, tradingPartnerId, cancellationToken);
         if (matches.Count == 0)
             return ConnectionChangeResult.NotFound("No connection found for this tenant and partner");
 
-        var pending = matches.FirstOrDefault(c => c.ApprovalStatus == ConnectionApprovalStatus.Pending);
+        // Several accounts may be pending at once - a dealer submits them together - so withdrawing
+        // "the request" has to say which. See UnsubscribeConnectionAsync.
+        var candidates = matches
+            .Where(c => c.ApprovalStatus == ConnectionApprovalStatus.Pending)
+            .ToList();
+
+        if (!string.IsNullOrWhiteSpace(accountNumber))
+        {
+            candidates = candidates
+                .Where(c => string.Equals(c.AccountNumber, accountNumber, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (candidates.Count == 0)
+                return ConnectionChangeResult.NotFound(
+                    $"No pending request found for account '{accountNumber}'");
+        }
+        else if (candidates.Count > 1)
+        {
+            return ConnectionChangeResult.Invalid(
+                "This tenant has several pending requests with this partner (" +
+                string.Join(", ", candidates.Select(c => c.AccountNumber).OrderBy(n => n)) +
+                "). Name the account to cancel, or use DELETE /api/v1/org/connections/{id}.");
+        }
+
+        var pending = candidates.FirstOrDefault();
         if (pending != null)
         {
             pending.ApprovalStatus = ConnectionApprovalStatus.Cancelled;
@@ -355,17 +398,45 @@ public class TenantConnectionService : ITenantConnectionService
     }
 
     public async Task<ConnectionChangeResult> UnsubscribeConnectionAsync(
-        int organizationId, string externalTenantId, int tradingPartnerId, CancellationToken cancellationToken = default)
+        int organizationId, string externalTenantId, int tradingPartnerId,
+        CancellationToken cancellationToken = default, string? accountNumber = null)
     {
         var matches = await FindConnectionsAsync(organizationId, externalTenantId, tradingPartnerId, cancellationToken);
         if (matches.Count == 0)
             return ConnectionChangeResult.NotFound("No connection found for this tenant and partner");
 
-        var approved = matches.FirstOrDefault(c => c.ApprovalStatus == ConnectionApprovalStatus.Approved);
+        // A dealer may hold several accounts with one partner, so "unsubscribe the dealer from the
+        // partner" no longer names a row. Picking the first approved one would switch off whichever
+        // account a query happened to return - possibly the one their storefront prices from.
+        var candidates = matches
+            .Where(c => c.ApprovalStatus == ConnectionApprovalStatus.Approved)
+            .ToList();
+
+        if (!string.IsNullOrWhiteSpace(accountNumber))
+        {
+            candidates = candidates
+                .Where(c => string.Equals(c.AccountNumber, accountNumber, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (candidates.Count == 0)
+                return ConnectionChangeResult.NotFound(
+                    $"No approved connection found for account '{accountNumber}'");
+        }
+        else if (candidates.Count > 1)
+        {
+            return ConnectionChangeResult.Invalid(
+                "This tenant holds several approved accounts with this partner (" +
+                string.Join(", ", candidates.Select(c => c.AccountNumber).OrderBy(n => n)) +
+                "). Name the account to unsubscribe, or use DELETE /api/v1/org/connections/{id}.");
+        }
+
+        var approved = candidates.FirstOrDefault();
         if (approved != null)
         {
             approved.ApprovalStatus = ConnectionApprovalStatus.Unsubscribed;
             approved.IsActive = false;
+            // Release the default slot: the unique index ignores approval status, so an
+            // unsubscribed row that stays default blocks every later nomination.
+            approved.IsDefault = false;
             approved.DecidedAt = DateTime.UtcNow;
             approved.UpdatedAt = DateTime.UtcNow;
             await _connectionRepository.UpdateAsync(approved, cancellationToken);

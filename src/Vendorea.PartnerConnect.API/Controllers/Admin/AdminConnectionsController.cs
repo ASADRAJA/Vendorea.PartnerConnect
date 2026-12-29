@@ -277,6 +277,10 @@ public class AdminConnectionsController : ControllerBase
         var previousStatus = connection.ApprovalStatus;
         connection.ApprovalStatus = ConnectionApprovalStatus.Denied;
         connection.IsActive = false;
+        // Denying an account that was already approved and default must release the default slot.
+        // The unique index does not filter on status, so a denied row keeping IsDefault would block
+        // every later nomination for this tenant and partner. See Transition in OrgController.
+        connection.IsDefault = false;
         connection.DecidedAt = DateTime.UtcNow;
         connection.DecisionReason = request?.Reason;
         await _connectionRepository.UpdateAsync(connection, cancellationToken);

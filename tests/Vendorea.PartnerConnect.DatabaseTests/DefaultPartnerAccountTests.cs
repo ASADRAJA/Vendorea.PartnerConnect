@@ -164,4 +164,53 @@ public class DefaultPartnerAccountTests : IAsyncLifetime
 
         await act.Should().NotThrowAsync();
     }
+
+    [Fact]
+    public async Task A_row_out_of_service_must_not_hold_the_default_slot()
+    {
+        // The index is filtered on "IsDefault" AND "TenantId" IS NOT NULL - it says nothing about
+        // approval status. So a denied or unsubscribed row that kept IsDefault still occupies its
+        // tenant's only default slot, and every later nomination fails on a duplicate key: the
+        // dealer can never have a default for this partner again without direct SQL.
+        //
+        // This is why Transition, DenyConnection and UnsubscribeConnectionAsync must each clear
+        // IsDefault, and why migration 20261229230753_ReleaseDefaultOnInactiveAccounts repairs
+        // rows written before they did. Narrowing the filter to active rows instead would be a
+        // bigger change than it looks: the pending-nomination mechanism relies on exactly the
+        // filter that is there.
+        await using var db = _pg.CreateContext();
+
+        var retired = Account(_tenantId, "0033822.00", isDefault: true);
+        retired.ApprovalStatus = ConnectionApprovalStatus.Unsubscribed;
+        retired.IsActive = false;
+        db.TenantPartnerAccounts.Add(retired);
+        await db.SaveChangesAsync();
+
+        db.TenantPartnerAccounts.Add(Account(_tenantId, "0033822.01", isDefault: true));
+
+        var act = async () => await db.SaveChangesAsync();
+
+        await act.Should().ThrowAsync<DbUpdateException>(
+            "an out-of-service row that keeps IsDefault blocks its replacement");
+    }
+
+    [Fact]
+    public async Task Releasing_the_default_lets_a_replacement_take_it()
+    {
+        // The other half of the same fact: once the retired row gives up IsDefault - which the
+        // fixed code paths now do - the replacement is accepted.
+        await using var db = _pg.CreateContext();
+
+        var retired = Account(_tenantId, "0033822.00", isDefault: false);
+        retired.ApprovalStatus = ConnectionApprovalStatus.Unsubscribed;
+        retired.IsActive = false;
+        db.TenantPartnerAccounts.Add(retired);
+        await db.SaveChangesAsync();
+
+        db.TenantPartnerAccounts.Add(Account(_tenantId, "0033822.01", isDefault: true));
+
+        var act = async () => await db.SaveChangesAsync();
+
+        await act.Should().NotThrowAsync();
+    }
 }

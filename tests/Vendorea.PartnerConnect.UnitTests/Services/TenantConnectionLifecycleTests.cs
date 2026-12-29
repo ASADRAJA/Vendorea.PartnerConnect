@@ -29,14 +29,19 @@ public class TenantConnectionLifecycleTests
         _connRepo.Setup(r => r.GetConnectionsAsync(OrgId, null, It.IsAny<CancellationToken>()))
             .ReturnsAsync(connections.ToList());
 
-    private static TenantPartnerAccount Conn(ConnectionApprovalStatus status, bool isActive) => new()
+    private static TenantPartnerAccount Conn(
+        ConnectionApprovalStatus status, bool isActive,
+        int id = 100, string accountNumber = "0033822.00", bool isDefault = false) => new()
     {
-        Id = 100,
+        Id = id,
         OrganizationId = OrgId,
+        TenantId = 9,
         ExternalTenantId = ExternalTenantId,
         TradingPartnerId = TradingPartnerId,
+        AccountNumber = accountNumber,
         ApprovalStatus = status,
-        IsActive = isActive
+        IsActive = isActive,
+        IsDefault = isDefault
     };
 
     [Fact]
@@ -119,5 +124,93 @@ public class TenantConnectionLifecycleTests
         var result = await _sut.CancelConnectionAsync(OrgId, ExternalTenantId, TradingPartnerId);
 
         result.Status.Should().Be(ConnectionChangeStatus.NotFound);
+    }
+
+    // ---- Releasing the default slot (UX_TenantPartnerAccounts_OneDefaultPerPartner) ----
+
+    [Fact]
+    public async Task Unsubscribing_the_default_releases_the_default_slot()
+    {
+        // The unique index is filtered on IsDefault AND TenantId IS NOT NULL and ignores approval
+        // status, so an unsubscribed row that keeps IsDefault holds the tenant's only default slot
+        // and every later nomination fails on a duplicate key. Proven against real PostgreSQL in
+        // DefaultPartnerAccountTests.A_row_out_of_service_must_not_hold_the_default_slot.
+        var conn = Conn(ConnectionApprovalStatus.Approved, isActive: true, isDefault: true);
+        HasConnections(conn);
+
+        await _sut.UnsubscribeConnectionAsync(OrgId, ExternalTenantId, TradingPartnerId);
+
+        conn.ApprovalStatus.Should().Be(ConnectionApprovalStatus.Unsubscribed);
+        conn.IsDefault.Should().BeFalse("a row out of service must not reserve the default");
+    }
+
+    // ---- Naming the account, rather than acting on whichever row came back first ----
+
+    [Fact]
+    public async Task Unsubscribe_refuses_to_guess_between_several_approved_accounts()
+    {
+        HasConnections(
+            Conn(ConnectionApprovalStatus.Approved, true, id: 1, accountNumber: "0033822.00", isDefault: true),
+            Conn(ConnectionApprovalStatus.Approved, true, id: 2, accountNumber: "0033822.01"));
+
+        var result = await _sut.UnsubscribeConnectionAsync(OrgId, ExternalTenantId, TradingPartnerId);
+
+        result.Status.Should().Be(ConnectionChangeStatus.InvalidState);
+        result.Error.Should().Contain("0033822.00").And.Contain("0033822.01",
+            "the caller needs to know which accounts it must choose between");
+    }
+
+    [Fact]
+    public async Task Unsubscribe_acts_on_the_named_account_only()
+    {
+        var keep = Conn(ConnectionApprovalStatus.Approved, true, id: 1, accountNumber: "0033822.00", isDefault: true);
+        var drop = Conn(ConnectionApprovalStatus.Approved, true, id: 2, accountNumber: "0033822.01");
+        HasConnections(keep, drop);
+
+        var result = await _sut.UnsubscribeConnectionAsync(
+            OrgId, ExternalTenantId, TradingPartnerId, accountNumber: "0033822.01");
+
+        result.Status.Should().Be(ConnectionChangeStatus.Ok);
+        drop.ApprovalStatus.Should().Be(ConnectionApprovalStatus.Unsubscribed);
+        keep.ApprovalStatus.Should().Be(ConnectionApprovalStatus.Approved, "the sibling is untouched");
+        keep.IsDefault.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task Unsubscribe_still_works_unnamed_when_there_is_only_one_account()
+    {
+        // The single-account callers that predate multiple accounts keep working.
+        var only = Conn(ConnectionApprovalStatus.Approved, isActive: true);
+        HasConnections(only);
+
+        var result = await _sut.UnsubscribeConnectionAsync(OrgId, ExternalTenantId, TradingPartnerId);
+
+        result.Status.Should().Be(ConnectionChangeStatus.Ok);
+        only.ApprovalStatus.Should().Be(ConnectionApprovalStatus.Unsubscribed);
+    }
+
+    [Fact]
+    public async Task Unsubscribe_reports_not_found_for_an_account_the_tenant_does_not_hold()
+    {
+        HasConnections(Conn(ConnectionApprovalStatus.Approved, isActive: true));
+
+        var result = await _sut.UnsubscribeConnectionAsync(
+            OrgId, ExternalTenantId, TradingPartnerId, accountNumber: "9999999.99");
+
+        result.Status.Should().Be(ConnectionChangeStatus.NotFound);
+    }
+
+    [Fact]
+    public async Task Cancel_refuses_to_guess_between_several_pending_requests()
+    {
+        // A dealer submits several accounts in one request, so several rows are pending at once.
+        HasConnections(
+            Conn(ConnectionApprovalStatus.Pending, false, id: 1, accountNumber: "0033822.00"),
+            Conn(ConnectionApprovalStatus.Pending, false, id: 2, accountNumber: "0033822.01"));
+
+        var result = await _sut.CancelConnectionAsync(OrgId, ExternalTenantId, TradingPartnerId);
+
+        result.Status.Should().Be(ConnectionChangeStatus.InvalidState);
+        result.Error.Should().Contain("0033822.01");
     }
 }

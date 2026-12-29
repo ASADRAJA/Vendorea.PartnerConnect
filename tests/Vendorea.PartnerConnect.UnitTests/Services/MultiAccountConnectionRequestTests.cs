@@ -217,4 +217,99 @@ public class MultiAccountConnectionRequestTests
 
         result.ErrorCode.Should().Be(ConnectionRequestErrors.EmptyAccountList);
     }
+
+    // ---- Reviving an account the dealer previously switched off ----
+
+    private TenantPartnerAccount Existing(
+        string accountNumber, ConnectionApprovalStatus status, bool isActive = false, int id = 10)
+    {
+        var row = new TenantPartnerAccount
+        {
+            Id = id,
+            OrganizationId = OrgId,
+            TenantId = 1,
+            ExternalTenantId = ExternalTenantId,
+            TradingPartnerId = PartnerId,
+            AccountNumber = accountNumber,
+            ApprovalStatus = status,
+            IsActive = isActive
+        };
+        _existing.Add(row);
+        return row;
+    }
+
+    [Fact]
+    public async Task An_unsubscribed_account_can_be_requested_again()
+    {
+        // It could not before: the duplicate check reserved the number for any row that was not
+        // Cancelled, so a dealer who switched an account off could never reconnect it - not by
+        // requesting, not by refreshing, and with no admin screen to undo it either.
+        Existing("0033822.01", ConnectionApprovalStatus.Unsubscribed);
+
+        // A lone account nominates itself: the no-default check runs before the duplicate check.
+        var result = await _service.RequestConnectionAsync(OrgId, Request(
+            new RequestConnectionAccountInput("0033822.01", DisplayName: "Will call", IsDefault: true)));
+
+        result.Success.Should().BeTrue();
+        _added.Should().ContainSingle().Which.AccountNumber.Should().Be("0033822.01");
+    }
+
+    [Fact]
+    public async Task A_denied_account_still_cannot_be_requested_again()
+    {
+        // An operator refused this account with the partner. A resubmission must not overturn
+        // that quietly; the operator re-approves the existing row instead.
+        Existing("0033822.01", ConnectionApprovalStatus.Denied);
+
+        var result = await _service.RequestConnectionAsync(OrgId, Request(
+            new RequestConnectionAccountInput("0033822.01", DisplayName: "Will call", IsDefault: true)));
+
+        result.Success.Should().BeFalse();
+        result.ErrorCode.Should().Be(ConnectionRequestErrors.DuplicateAccountNumber);
+        _added.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task A_refresh_revives_an_unsubscribed_account_without_a_second_approval()
+    {
+        // The operator already verified this account with the partner and the dealer only ever
+        // turned it off themselves, so resubmitting it is the same round-trip as omitting and
+        // restoring an account - not a fresh claim needing review.
+        var row = Existing("0033822.01", ConnectionApprovalStatus.Unsubscribed);
+        Existing("0033822.00", ConnectionApprovalStatus.Approved, isActive: true, id: 11);
+
+        var result = await _service.RefreshAccountsAsync(
+            OrgId, ExternalTenantId, PartnerId,
+            new[]
+            {
+                new RequestConnectionAccountInput("0033822.00", IsDefault: true),
+                new RequestConnectionAccountInput("0033822.01", IsDefault: false)
+            });
+
+        result.Success.Should().BeTrue();
+        row.ApprovalStatus.Should().Be(ConnectionApprovalStatus.Approved);
+        row.IsActive.Should().BeTrue();
+        result.Reactivated.Should().ContainSingle().Which.AccountNumber.Should().Be("0033822.01");
+        _added.Should().BeEmpty("the original row carries the orders and price history");
+    }
+
+    [Fact]
+    public async Task A_refresh_does_not_revive_a_denied_account()
+    {
+        var row = Existing("0033822.01", ConnectionApprovalStatus.Denied);
+        Existing("0033822.00", ConnectionApprovalStatus.Approved, isActive: true, id: 11);
+
+        var result = await _service.RefreshAccountsAsync(
+            OrgId, ExternalTenantId, PartnerId,
+            new[]
+            {
+                new RequestConnectionAccountInput("0033822.00", IsDefault: true),
+                new RequestConnectionAccountInput("0033822.01", IsDefault: false)
+            });
+
+        result.Success.Should().BeTrue();
+        row.ApprovalStatus.Should().Be(ConnectionApprovalStatus.Denied, "an operator's refusal stands");
+        row.IsActive.Should().BeFalse();
+        result.Reactivated.Should().BeEmpty();
+    }
 }
