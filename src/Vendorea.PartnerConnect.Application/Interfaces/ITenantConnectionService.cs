@@ -65,6 +65,32 @@ public record RequestConnectionResult(
         => new(true, null, accounts.FirstOrDefault(a => a.IsDefault) ?? accounts[0], accounts);
 }
 
+/// <summary>
+/// What reconciling a dealer's account list actually did, itemised so the caller never has to
+/// infer it.
+/// </summary>
+public record RefreshAccountsResult(
+    bool Success,
+    string? Error,
+    string? ErrorCode,
+    IReadOnlyList<TenantPartnerAccount> Unchanged,
+    IReadOnlyList<TenantPartnerAccount> Disabled,
+    IReadOnlyList<TenantPartnerAccount> AddedPending,
+    IReadOnlyList<TenantPartnerAccount> Reactivated)
+{
+    private static readonly TenantPartnerAccount[] None = Array.Empty<TenantPartnerAccount>();
+
+    public static RefreshAccountsResult Failed(string error, string? errorCode = null)
+        => new(false, error, errorCode, None, None, None, None);
+
+    public static RefreshAccountsResult Succeeded(
+        IReadOnlyList<TenantPartnerAccount> unchanged,
+        IReadOnlyList<TenantPartnerAccount> disabled,
+        IReadOnlyList<TenantPartnerAccount> addedPending,
+        IReadOnlyList<TenantPartnerAccount> reactivated)
+        => new(true, null, null, unchanged, disabled, addedPending, reactivated);
+}
+
 /// <summary>Why a connection request was refused, for mapping to a specific HTTP error.</summary>
 public static class ConnectionRequestErrors
 {
@@ -72,6 +98,16 @@ public static class ConnectionRequestErrors
     public const string NoDefaultAccount = "NO_DEFAULT_ACCOUNT";
     public const string MultipleDefaultAccounts = "MULTIPLE_DEFAULT_ACCOUNTS";
     public const string DuplicateAccountNumber = "DUPLICATE_ACCOUNT_NUMBER";
+
+    /// <summary>
+    /// The submission drops the account the price file is published against without naming a
+    /// replacement. Refused rather than silently promoting another, which would change what a
+    /// storefront sells at with nobody aware.
+    /// </summary>
+    public const string DefaultAccountRemoved = "DEFAULT_ACCOUNT_REMOVED";
+
+    /// <summary>No accounts exist for this tenant and partner, so there is nothing to refresh.</summary>
+    public const string ConnectionNotFound = "CONNECTION_NOT_FOUND";
 }
 
 /// <summary>Result of a cancel/unsubscribe state change, mapping to HTTP outcomes.</summary>
@@ -101,6 +137,29 @@ public interface ITenantConnectionService
 {
     Task<RequestConnectionResult> RequestConnectionAsync(
         int organizationId, RequestConnectionInput input, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Reconciles a dealer's accounts with one partner against the full desired set.
+    /// </summary>
+    /// <remarks>
+    /// Declarative, not incremental: whatever is omitted is disabled. The caller sends the whole
+    /// set every time, so a missed message cannot leave the two systems disagreeing, and sending
+    /// the same set twice does nothing.
+    ///
+    /// Removals apply immediately - a dealer disclaiming access they already have is safe.
+    /// Additions queue as Pending, because adding an account is a claim to hold it, which is what
+    /// connection approval exists to check.
+    ///
+    /// Accounts are disabled, never deleted: they carry orders and price history, and the schema
+    /// refuses to delete them anyway. Re-adding one reactivates the original row so historic
+    /// orders still point at it - its id is what the caller sends when placing an order.
+    /// </remarks>
+    Task<RefreshAccountsResult> RefreshAccountsAsync(
+        int organizationId,
+        string externalTenantId,
+        int tradingPartnerId,
+        IReadOnlyList<RequestConnectionAccountInput> accounts,
+        CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Cancels a still-<c>Pending</c> connection request on the merchant's behalf. The connection is

@@ -325,6 +325,57 @@ public class OrgController : ControllerBase
         return Ok(MapConnectionGroup(request.ExternalTenantId, request.TradingPartnerId, result.Accounts!));
     }
 
+    /// <summary>
+    /// Reconciles a dealer's accounts with one partner against the full desired set.
+    /// </summary>
+    /// <remarks>
+    /// A PUT of the WHOLE set, not a POST of an addition: anything omitted is disabled. Keyed by
+    /// tenant and partner rather than by a connection id, because PartnerConnect has no connection
+    /// record - an account is the connection - and a dealer's accounts with a partner are exactly
+    /// identified by that pair. The caller therefore needs nothing it does not already hold.
+    /// </remarks>
+    [HttpPut("connections/accounts")]
+    [RequireScope(ApiScopes.ConnectionsWrite)]
+    public async Task<IActionResult> RefreshConnectionAccounts(
+        [FromBody] OrgRefreshAccountsRequest request, CancellationToken cancellationToken)
+    {
+        var (org, error) = await ResolveOrgAsync(cancellationToken);
+        if (org is null)
+            return error!;
+
+        var result = await _connectionService.RefreshAccountsAsync(
+            org.Id,
+            request.ExternalTenantId,
+            request.TradingPartnerId,
+            request.Accounts?.Select(a => new RequestConnectionAccountInput(
+                a.AccountNumber, a.SpecialIdentifyingCode, a.DisplayName, a.IsDefault)).ToList()
+                ?? new List<RequestConnectionAccountInput>(),
+            cancellationToken);
+
+        if (!result.Success)
+        {
+            if (result.ErrorCode == ConnectionRequestErrors.ConnectionNotFound)
+                return NotFound(new { error = result.Error, code = result.ErrorCode });
+
+            return UnprocessableEntity(new { error = result.Error, code = result.ErrorCode });
+        }
+
+        _logger.LogInformation(
+            "Org {OrgId} refreshed accounts for tenant {ExternalTenantId}: {Disabled} disabled, {Added} added",
+            org.Id, request.ExternalTenantId, result.Disabled.Count, result.AddedPending.Count);
+
+        // Itemised, so the caller never infers what happened from what it sent.
+        return Ok(new
+        {
+            externalTenantId = request.ExternalTenantId,
+            tradingPartnerId = request.TradingPartnerId,
+            unchanged = result.Unchanged.Select(MapAccount).ToList(),
+            disabled = result.Disabled.Select(MapAccount).ToList(),
+            addedPending = result.AddedPending.Select(MapAccount).ToList(),
+            reactivated = result.Reactivated.Select(MapAccount).ToList()
+        });
+    }
+
     /// <summary>Lists this org's connection requests and their statuses.</summary>
     [HttpGet("connections")]
     [RequireScope(ApiScopes.ConnectionsRead)]
@@ -1867,6 +1918,19 @@ public class OrgConnectionRequest
     public string? SpecialIdentifyingCode { get; set; }
     public string? Notes { get; set; }
     public Dictionary<string, string>? ConfirmationFields { get; set; }
+}
+
+/// <summary>The full desired set of a dealer's accounts with one partner.</summary>
+public class OrgRefreshAccountsRequest
+{
+    public string ExternalTenantId { get; set; } = string.Empty;
+    public int TradingPartnerId { get; set; }
+
+    /// <summary>
+    /// Every account the dealer should hold with this partner. Omitting one disables it, so this
+    /// must always be the complete set and never a delta.
+    /// </summary>
+    public List<OrgConnectionAccountRequest>? Accounts { get; set; }
 }
 
 /// <summary>One account on a connection request.</summary>

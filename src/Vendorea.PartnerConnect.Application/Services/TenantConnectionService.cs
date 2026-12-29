@@ -129,6 +129,174 @@ public class TenantConnectionService : ITenantConnectionService
         return RequestConnectionResult.Succeeded(ordered);
     }
 
+    public async Task<RefreshAccountsResult> RefreshAccountsAsync(
+        int organizationId,
+        string externalTenantId,
+        int tradingPartnerId,
+        IReadOnlyList<RequestConnectionAccountInput> accounts,
+        CancellationToken cancellationToken = default)
+    {
+        var desired = accounts?
+            .Where(a => !string.IsNullOrWhiteSpace(a.AccountNumber))
+            .Select(a => a with { AccountNumber = a.AccountNumber.Trim() })
+            .ToList() ?? new List<RequestConnectionAccountInput>();
+
+        if (desired.Count == 0)
+            return RefreshAccountsResult.Failed(
+                "At least one account is required", ConnectionRequestErrors.EmptyAccountList);
+
+        var duplicate = desired
+            .GroupBy(a => a.AccountNumber, StringComparer.OrdinalIgnoreCase)
+            .FirstOrDefault(g => g.Count() > 1);
+        if (duplicate is not null)
+            return RefreshAccountsResult.Failed(
+                $"Account number '{duplicate.Key}' appears more than once",
+                ConnectionRequestErrors.DuplicateAccountNumber);
+
+        var defaults = desired.Count(a => a.IsDefault);
+        if (defaults == 0)
+            return RefreshAccountsResult.Failed(
+                "Exactly one account must be marked default", ConnectionRequestErrors.NoDefaultAccount);
+        if (defaults > 1)
+            return RefreshAccountsResult.Failed(
+                "Only one account may be marked default", ConnectionRequestErrors.MultipleDefaultAccounts);
+
+        var existing = await FindConnectionsAsync(
+            organizationId, externalTenantId, tradingPartnerId, cancellationToken);
+        if (existing.Count == 0)
+            return RefreshAccountsResult.Failed(
+                "No connection exists for this tenant and partner",
+                ConnectionRequestErrors.ConnectionNotFound);
+
+        var wanted = desired.ToDictionary(a => a.AccountNumber, StringComparer.OrdinalIgnoreCase);
+
+        // Dropping the account a storefront's prices come from, without naming a replacement, is
+        // refused rather than quietly promoting another. The caller nominates its own default, so
+        // this only bites when the current default is simply absent from the submission.
+        var currentDefault = existing.FirstOrDefault(c => c.IsDefault && c.IsActive);
+        if (currentDefault is not null && !wanted.ContainsKey(currentDefault.AccountNumber))
+        {
+            return RefreshAccountsResult.Failed(
+                $"Account '{currentDefault.AccountNumber}' is the current default and cannot be removed " +
+                "without nominating a replacement in the same submission",
+                ConnectionRequestErrors.DefaultAccountRemoved);
+        }
+
+        var unchanged = new List<TenantPartnerAccount>();
+        var disabled = new List<TenantPartnerAccount>();
+        var addedPending = new List<TenantPartnerAccount>();
+        var reactivated = new List<TenantPartnerAccount>();
+
+        // Omitted means disabled. Never deleted: the rows carry orders and price history, and an
+        // order already placed on one still has its acknowledgement, shipment notice and invoice
+        // to receive - inbound correlation does not check whether the account is still active.
+        foreach (var account in existing)
+        {
+            if (wanted.ContainsKey(account.AccountNumber) || !account.IsActive)
+                continue;
+            if (account.ApprovalStatus == ConnectionApprovalStatus.Cancelled)
+                continue;
+
+            account.IsActive = false;
+            account.IsDefault = false;
+            account.UpdatedAt = DateTime.UtcNow;
+            await _connectionRepository.UpdateAsync(account, cancellationToken);
+            disabled.Add(account);
+
+            _logger.LogInformation(
+                "Account {AccountId} ({AccountNumber}) disabled: omitted from the submitted set for tenant {ExternalTenantId}",
+                account.Id, account.AccountNumber, externalTenantId);
+        }
+
+        foreach (var want in desired)
+        {
+            var match = existing.FirstOrDefault(c =>
+                string.Equals(c.AccountNumber, want.AccountNumber, StringComparison.OrdinalIgnoreCase));
+
+            if (match is null)
+            {
+                // An addition is a claim to hold that account with the partner, so it queues for
+                // approval rather than becoming usable on the dealer's say-so.
+                var template = existing[0];
+                var created = await _connectionRepository.AddAsync(new TenantPartnerAccount
+                {
+                    OrganizationId = organizationId,
+                    ExternalTenantId = externalTenantId,
+                    TradingPartnerId = tradingPartnerId,
+                    AccountNumber = want.AccountNumber,
+                    DisplayName = want.DisplayName,
+                    IsDefault = want.IsDefault,
+                    BusinessName = template.BusinessName,
+                    ContactFirstName = template.ContactFirstName,
+                    ContactLastName = template.ContactLastName,
+                    ContactEmail = template.ContactEmail,
+                    SpecialIdentifyingCode = string.IsNullOrWhiteSpace(want.SpecialIdentifyingCode)
+                        ? want.AccountNumber
+                        : want.SpecialIdentifyingCode,
+                    ApprovalStatus = ConnectionApprovalStatus.Pending,
+                    IsActive = false,
+                    CreatedAt = DateTime.UtcNow
+                }, cancellationToken);
+
+                addedPending.Add(created);
+                continue;
+            }
+
+            var changed = false;
+
+            // Reactivating the ORIGINAL row rather than creating a second one. Its id is what the
+            // caller sends when placing an order, and historic orders point at it; a new row would
+            // orphan that history - and the unique index would refuse it anyway.
+            if (!match.IsActive && match.ApprovalStatus == ConnectionApprovalStatus.Approved)
+            {
+                match.IsActive = true;
+                changed = true;
+                reactivated.Add(match);
+                _logger.LogInformation(
+                    "Account {AccountId} ({AccountNumber}) reactivated for tenant {ExternalTenantId}",
+                    match.Id, match.AccountNumber, externalTenantId);
+            }
+
+            if (!string.IsNullOrWhiteSpace(want.DisplayName) && match.DisplayName != want.DisplayName)
+            {
+                match.DisplayName = want.DisplayName;
+                changed = true;
+            }
+
+            // The default only moves between accounts that are actually usable. A pending account
+            // cannot become the one a storefront prices from until it is approved.
+            var shouldBeDefault = want.IsDefault && match.ApprovalStatus == ConnectionApprovalStatus.Approved;
+            if (match.IsDefault != shouldBeDefault && match.TenantId is not null)
+            {
+                match.IsDefault = shouldBeDefault;
+                changed = true;
+                _logger.LogInformation(
+                    "Account {AccountId} ({AccountNumber}) default changed to {IsDefault} for tenant {ExternalTenantId}",
+                    match.Id, match.AccountNumber, shouldBeDefault, externalTenantId);
+            }
+
+            if (changed)
+            {
+                match.UpdatedAt = DateTime.UtcNow;
+                await _connectionRepository.UpdateAsync(match, cancellationToken);
+                if (!reactivated.Contains(match))
+                    unchanged.Add(match);
+            }
+            else
+            {
+                unchanged.Add(match);
+            }
+        }
+
+        _logger.LogInformation(
+            "Refreshed accounts for tenant {ExternalTenantId} partner {PartnerId}: " +
+            "{Unchanged} unchanged, {Disabled} disabled, {Added} added, {Reactivated} reactivated",
+            externalTenantId, tradingPartnerId,
+            unchanged.Count, disabled.Count, addedPending.Count, reactivated.Count);
+
+        return RefreshAccountsResult.Succeeded(unchanged, disabled, addedPending, reactivated);
+    }
+
     /// <summary>
     /// Reduces the two request shapes to one list of accounts.
     /// </summary>
