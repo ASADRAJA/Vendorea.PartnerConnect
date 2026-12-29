@@ -21,6 +21,17 @@ public class StockCheckRequest
 
     /// <summary>True (default): only return DCs with quantity available to sell.</summary>
     public bool AvailableOnly { get; set; } = true;
+
+    /// <summary>
+    /// The dealer account to price against. Omit for the dealer's default account.
+    /// </summary>
+    /// <remarks>
+    /// A PartnerConnect account id, not an account number. The number is what reaches the partner
+    /// as the field they price against, so accepting a raw string from the caller would let a bug
+    /// on either side quote a dealer prices for an account they do not hold. With an id,
+    /// validation is a lookup - and it is the same identifier already sent on orders.
+    /// </remarks>
+    public int? PartnerConnectionId { get; set; }
 }
 
 /// <summary>M360-facing response for a stock/price check.</summary>
@@ -28,6 +39,15 @@ public class StockCheckResponse
 {
     /// <summary>True if the partner returned a successful result.</summary>
     public bool Success { get; set; }
+
+    /// <summary>
+    /// The account this result was priced against, echoed so a price is never ambiguous about
+    /// where it came from - particularly when the caller omitted one and got the default.
+    /// </summary>
+    public int? PartnerConnectionId { get; set; }
+
+    /// <summary>That account's number.</summary>
+    public string? AccountNumber { get; set; }
 
     /// <summary>Partner status/error message (e.g. "OK").</summary>
     public string? Message { get; set; }

@@ -21,7 +21,8 @@ public class SprStockCheckService : ISprStockCheckService
         if (string.IsNullOrWhiteSpace(request.ItemNumber) || string.IsNullOrWhiteSpace(request.ExternalTenantId))
             return new StockCheckOutcome(StockCheckStatus.InvalidRequest, Error: "ItemNumber and ExternalTenantId are required");
 
-        var ctx = await _context.ResolveAsync(organizationId, request.ExternalTenantId, cancellationToken);
+        var ctx = await _context.ResolveAsync(
+            organizationId, request.ExternalTenantId, cancellationToken, request.PartnerConnectionId);
         switch (ctx.Status)
         {
             case SprContextStatus.NoDefaultAccount:
@@ -47,7 +48,14 @@ public class SprStockCheckService : ISprStockCheckService
             ? await _spr.QuickCheckPlusAsync(ctx.Config!, query, cancellationToken)
             : await _spr.DealerStockCheckAsync(ctx.Config!, query, cancellationToken);
 
-        return new StockCheckOutcome(StockCheckStatus.Ok, Map(result));
+        // The account is echoed from the resolved context, not from the request: when the caller
+        // omitted one it got the dealer's default, and the response should say which that was
+        // rather than leave the price ambiguous about its basis.
+        var response = Map(result);
+        response.PartnerConnectionId = ctx.Config!.PricingAccountId;
+        response.AccountNumber = ctx.Config.PricingAccountNumber;
+
+        return new StockCheckOutcome(StockCheckStatus.Ok, response);
     }
 
     private static StockCheckResponse Map(SprStockCheckResult r) => new()

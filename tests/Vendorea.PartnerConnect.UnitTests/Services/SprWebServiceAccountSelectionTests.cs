@@ -180,6 +180,35 @@ public class SprWebServiceAccountSelectionTests
     }
 
     [Fact]
+    public async Task The_resolved_account_is_reported_so_a_price_can_say_where_it_came_from()
+    {
+        // The caller omitted an account and got the default. Without the echo a price is a number
+        // with no stated basis, which is the problem this whole change is about.
+        var resolver = ResolverOver(
+            Account(41, "0033822.00", isDefault: true),
+            Account(42, "0033822.01", isDefault: false));
+
+        var result = await resolver.ResolveAsync(_org.Id, ExternalTenantId, default);
+
+        result.Config!.PricingAccountId.Should().Be(41);
+        result.Config.PricingAccountNumber.Should().Be("0033822.00");
+    }
+
+    [Fact]
+    public async Task An_inactive_account_cannot_be_priced_against()
+    {
+        // A disabled account is one the dealer has disclaimed; quoting on it would be quoting on
+        // a contract they no longer use.
+        var disabled = Account(42, "0033822.01", isDefault: false);
+        disabled.IsActive = false;
+        var resolver = ResolverOver(Account(41, "0033822.00", isDefault: true), disabled);
+
+        var result = await resolver.ResolveAsync(_org.Id, ExternalTenantId, default, partnerConnectionId: 42);
+
+        result.Status.Should().Be(SprContextStatus.NoActiveConnection);
+    }
+
+    [Fact]
     public async Task A_group_code_still_falls_back_to_the_account_number()
     {
         // Existing behaviour for connections with no SpecialIdentifyingCode set.
