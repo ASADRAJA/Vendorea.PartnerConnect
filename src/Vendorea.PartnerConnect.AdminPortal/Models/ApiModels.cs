@@ -626,6 +626,12 @@ public class OnboardOrganizationResult
 // Tenant-partner connection models
 public class TenantConnectionDto
 {
+    /// <summary>The dealer's own label for this account.</summary>
+    public string? DisplayName { get; set; }
+
+    /// <summary>The account the partner's price file is published against.</summary>
+    public bool IsDefault { get; set; }
+
     public int Id { get; set; }
     public int OrganizationId { get; set; }
     public string? OrganizationName { get; set; }

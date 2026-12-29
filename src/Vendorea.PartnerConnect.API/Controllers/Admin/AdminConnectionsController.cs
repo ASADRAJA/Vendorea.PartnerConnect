@@ -195,6 +195,24 @@ public class AdminConnectionsController : ControllerBase
         connection.TenantId = tenant.Id;
         connection.ApprovalStatus = ConnectionApprovalStatus.Approved;
         connection.IsActive = true;
+
+        // The first approved account for a tenant and partner becomes its default - the account
+        // the price file is published against, and the one live pricing is quoted on. Without
+        // this a newly approved connection would have no default at all, and the web-service
+        // resolver refuses to guess which account to price against.
+        //
+        // Only when there is none: a later account must not quietly take over from the one a
+        // dealer's storefront prices already come from.
+        var existingDefault = await _connectionRepository.GetDefaultAccountAsync(
+            tenant.Id, connection.TradingPartnerId, cancellationToken);
+        if (existingDefault is null)
+        {
+            connection.IsDefault = true;
+            _logger.LogInformation(
+                "Account {AccountId} ({AccountNumber}) is the default for tenant {TenantId} partner {PartnerId}",
+                connection.Id, connection.AccountNumber, tenant.Id, connection.TradingPartnerId);
+        }
+
         connection.VerifiedAt = DateTime.UtcNow;
         connection.DecidedAt = DateTime.UtcNow;
         connection.DecisionReason = request?.Reason;
@@ -278,6 +296,8 @@ public class AdminConnectionsController : ControllerBase
             TenantId = c.TenantId,
             TenantName = c.Tenant?.Name,
             AccountNumber = c.AccountNumber,
+            DisplayName = c.DisplayName,
+            IsDefault = c.IsDefault,
             ContactFirstName = c.ContactFirstName,
             ContactLastName = c.ContactLastName,
             SpecialIdentifyingCode = c.SpecialIdentifyingCode,
@@ -302,6 +322,13 @@ public class ConnectionDto
     public int? TenantId { get; set; }
     public string? TenantName { get; set; }
     public string AccountNumber { get; set; } = string.Empty;
+
+    /// <summary>The dealer's own label for this account. "0033822.01" tells an operator nothing.</summary>
+    public string? DisplayName { get; set; }
+
+    /// <summary>Whether this is the account the partner's price file is published against.</summary>
+    public bool IsDefault { get; set; }
+
     public string? ContactFirstName { get; set; }
     public string? ContactLastName { get; set; }
     public string? SpecialIdentifyingCode { get; set; }

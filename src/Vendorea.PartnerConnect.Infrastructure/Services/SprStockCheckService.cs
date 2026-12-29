@@ -24,6 +24,11 @@ public class SprStockCheckService : ISprStockCheckService
         var ctx = await _context.ResolveAsync(organizationId, request.ExternalTenantId, cancellationToken);
         switch (ctx.Status)
         {
+            case SprContextStatus.NoDefaultAccount:
+                // Surfaced as a configuration problem, not a missing connection: the tenant has
+                // active SPR accounts, but none is marked default, so there is no basis for
+                // choosing which to price against.
+                return new StockCheckOutcome(StockCheckStatus.NotConfigured, Error: "This tenant has no default SPR account; set one before requesting live pricing");
             case SprContextStatus.NotConfigured:
                 return new StockCheckOutcome(StockCheckStatus.NotConfigured, Error: "SPR web services are not configured for this partner");
             case SprContextStatus.NoActiveConnection:

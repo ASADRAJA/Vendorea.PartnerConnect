@@ -5,7 +5,18 @@ using Vendorea.PartnerConnect.PartnerAdapters.SPR.Soap;
 
 namespace Vendorea.PartnerConnect.Infrastructure.Services;
 
-public enum SprContextStatus { Ok, NotConfigured, NoActiveConnection }
+public enum SprContextStatus
+{
+    Ok,
+    NotConfigured,
+    NoActiveConnection,
+
+    /// <summary>
+    /// The tenant has active SPR accounts but none is marked default, so there is no basis for
+    /// choosing which one to price against. Reported rather than guessed.
+    /// </summary>
+    NoDefaultAccount
+}
 
 public record SprWebServiceContextResult(SprContextStatus Status, SprWebServiceConfig? Config);
 
@@ -33,7 +44,21 @@ public class SprWebServiceContextResolver
         _credentialProtector = credentialProtector;
     }
 
-    public async Task<SprWebServiceContextResult> ResolveAsync(int organizationId, string externalTenantId, CancellationToken cancellationToken)
+    /// <summary>
+    /// Resolves the SPR web-service context for a tenant, optionally pricing against a specific
+    /// account rather than the tenant's default.
+    /// </summary>
+    /// <param name="partnerConnectionId">
+    /// The account to price against (a TenantPartnerAccount id). Omit for the tenant's default.
+    /// Validated to belong to this organization and this tenant before it is used - it ends up on
+    /// the wire as the number SPR prices against, so a caller must not be able to name an account
+    /// the dealer does not hold.
+    /// </param>
+    public async Task<SprWebServiceContextResult> ResolveAsync(
+        int organizationId,
+        string externalTenantId,
+        CancellationToken cancellationToken,
+        int? partnerConnectionId = null)
     {
         var partner = await _partnerRepository.GetByCodeAsync(SprPartnerCode, cancellationToken);
         if (partner is null)
@@ -52,15 +77,35 @@ public class SprWebServiceContextResolver
         var approved = await _connectionRepository.GetConnectionsAsync(
             organizationId, ConnectionApprovalStatus.Approved, cancellationToken);
 
-        var connection = approved.FirstOrDefault(c =>
+        var tenantAccounts = approved.Where(c =>
             c.TradingPartnerId == partner.Id
             && string.Equals(c.ExternalTenantId, externalTenantId, StringComparison.OrdinalIgnoreCase)
             && c.Tenant is not null
             && c.Organization is not null
-            && EffectiveStatus.IsConnectionEffectivelyActive(c, c.Tenant, c.Organization));
+            && EffectiveStatus.IsConnectionEffectivelyActive(c, c.Tenant, c.Organization))
+            .ToList();
 
-        if (connection is null)
+        if (tenantAccounts.Count == 0)
             return new SprWebServiceContextResult(SprContextStatus.NoActiveConnection, null);
+
+        // The tenant's identity with SPR comes from its DEFAULT account, not from whichever row a
+        // query returned first. This used to be FirstOrDefault, which was right only while every
+        // dealer had one account; with several it priced against an arbitrary one and said nothing.
+        var defaultAccount = tenantAccounts.FirstOrDefault(c => c.IsDefault);
+        if (defaultAccount is null)
+            return new SprWebServiceContextResult(SprContextStatus.NoDefaultAccount, null);
+
+        // The account being priced. Defaults to the tenant's default; a caller may name another,
+        // but only one this tenant actually holds.
+        var pricingAccount = defaultAccount;
+        if (partnerConnectionId is not null)
+        {
+            pricingAccount = tenantAccounts.FirstOrDefault(c => c.Id == partnerConnectionId.Value);
+            if (pricingAccount is null)
+                return new SprWebServiceContextResult(SprContextStatus.NoActiveConnection, null);
+        }
+
+        var connection = defaultAccount;
 
         // GroupCode is PER-TENANT: each SPR-subscribed tenant is itself an SPR customer with its own
         // web-services group code, stored on the connection (SpecialIdentifyingCode). It is DISTINCT
@@ -78,7 +123,13 @@ public class SprWebServiceContextResolver
             GroupCode = groupCode,
             UserId = config.WebServicesUserId!,
             Password = credentials.WebServicesPassword!,
-            CustNumber = connection.AccountNumber,
+            // GroupCode (above) authenticates the TENANT and stays the default account's.
+            // CustNumber is the account SPR PRICES against and follows the requested one.
+            // Taking both from the same row would send a sub-account number as the group code,
+            // which is not a web-services identity and would fail authentication.
+            CustNumber = pricingAccount.AccountNumber,
+            PricingAccountId = pricingAccount.Id,
+            PricingAccountNumber = pricingAccount.AccountNumber,
             TimeoutSeconds = config.WebServicesTimeoutSeconds
         });
     }

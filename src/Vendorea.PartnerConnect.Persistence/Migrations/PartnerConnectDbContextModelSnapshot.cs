@@ -8484,6 +8484,11 @@ namespace Vendorea.PartnerConnect.Persistence.Migrations
 
                     b.HasIndex("OrganizationId", "ApprovalStatus");
 
+                    b.HasIndex("TenantId", "TradingPartnerId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_TenantPartnerAccounts_OneDefaultPerPartner")
+                        .HasFilter("\"IsDefault\" AND \"TenantId\" IS NOT NULL");
+
                     b.HasIndex("TenantId", "TradingPartnerId", "AccountNumber")
                         .IsUnique()
                         .HasFilter("\"TenantId\" IS NOT NULL");

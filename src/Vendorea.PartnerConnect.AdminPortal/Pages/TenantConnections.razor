@@ -91,7 +91,18 @@
                                         <td>@(c.PartnerName ?? $"Partner #{c.TradingPartnerId}")</td>
                                         <td><code>@c.ExternalTenantId</code></td>
                                         <td>@($"{c.ContactFirstName} {c.ContactLastName}".Trim())</td>
-                                        <td>@c.AccountNumber</td>
+                                        <td>
+                                            @c.AccountNumber
+                                            @if (c.IsDefault)
+                                            {
+                                                <span class="badge bg-primary ms-1" title="The account the price file is published against">Default</span>
+                                            }
+                                            @if (!string.IsNullOrWhiteSpace(c.DisplayName))
+                                            {
+                                                <br>
+                                                <small class="text-muted">@c.DisplayName</small>
+                                            }
+                                        </td>
                                         <td><span class="badge @StatusBadge(c.ApprovalStatus)">@c.ApprovalStatus</span></td>
                                         <td>@Tz.Format(c.CreatedAt, "d")</td>
                                         <td>
@@ -245,7 +256,18 @@
                         <dt class="col-5">Partner</dt><dd class="col-7">@selected.PartnerName</dd>
                         <dt class="col-5">Tenant's Org Id</dt><dd class="col-7">@selected.ExternalTenantId</dd>
                         <dt class="col-5">Tenant</dt><dd class="col-7">@(selected.TenantName ?? "(created on approval)")</dd>
-                        <dt class="col-5">Account #</dt><dd class="col-7">@selected.AccountNumber</dd>
+                        <dt class="col-5">Account #</dt>
+                        <dd class="col-7">
+                            @selected.AccountNumber
+                            @if (selected.IsDefault)
+                            {
+                                <span class="badge bg-primary ms-1">Default</span>
+                            }
+                        </dd>
+                        @if (!string.IsNullOrWhiteSpace(selected.DisplayName))
+                        {
+                            <dt class="col-5">Label</dt><dd class="col-7">@selected.DisplayName</dd>
+                        }
                         <dt class="col-5">Contact</dt><dd class="col-7">@($"{selected.ContactFirstName} {selected.ContactLastName}".Trim())</dd>
                         <dt class="col-5">Special Code</dt><dd class="col-7">@selected.SpecialIdentifyingCode</dd>
                         <dt class="col-5">Status</dt><dd class="col-7">@selected.ApprovalStatus</dd>

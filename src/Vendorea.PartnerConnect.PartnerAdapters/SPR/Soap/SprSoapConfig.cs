@@ -17,6 +17,15 @@ public class SprWebServiceConfig
     /// <summary>Dealer's SPR customer/account number. Required for dealer pricing; optional otherwise.</summary>
     public string? CustNumber { get; set; }
 
+    /// <summary>
+    /// The PartnerConnect account id behind <see cref="CustNumber"/>, so a response can say which
+    /// account it was priced against rather than leaving the caller to infer it.
+    /// </summary>
+    public int? PricingAccountId { get; set; }
+
+    /// <summary>The same account's number, echoed for the same reason.</summary>
+    public string? PricingAccountNumber { get; set; }
+
     public int TimeoutSeconds { get; set; } = 30;
 }
 
