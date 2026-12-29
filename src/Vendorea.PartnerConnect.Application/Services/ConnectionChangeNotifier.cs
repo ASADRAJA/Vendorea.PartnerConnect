@@ -9,15 +9,18 @@ namespace Vendorea.PartnerConnect.Application.Services;
 public class ConnectionChangeNotifier : IConnectionChangeNotifier
 {
     private readonly ITradingPartnerRepository _partners;
+    private readonly ITenantPartnerAccountRepository _accounts;
     private readonly IOutboxService _outbox;
     private readonly ILogger<ConnectionChangeNotifier> _logger;
 
     public ConnectionChangeNotifier(
         ITradingPartnerRepository partners,
+        ITenantPartnerAccountRepository accounts,
         IOutboxService outbox,
         ILogger<ConnectionChangeNotifier> logger)
     {
         _partners = partners;
+        _accounts = accounts;
         _outbox = outbox;
         _logger = logger;
     }
@@ -42,6 +45,7 @@ public class ConnectionChangeNotifier : IConnectionChangeNotifier
         try
         {
             var partner = await _partners.GetByIdAsync(account.TradingPartnerId, cancellationToken);
+            var accounts = await BuildAccountSetAsync(account, cancellationToken);
 
             await _outbox.EnqueueAsync(
                 Merchant360OutboxMessageTypes.SubscriptionStatus,
@@ -57,18 +61,7 @@ public class ConnectionChangeNotifier : IConnectionChangeNotifier
                         NewStatus = account.ApprovalStatus.ToString(),
                         ChangedAt = DateTime.UtcNow,
                         ChangedBy = string.IsNullOrWhiteSpace(changedBy) ? "admin" : changedBy,
-                        Accounts =
-                        {
-                            new SubscriptionAccountDto
-                            {
-                                PartnerConnectionId = account.Id,
-                                AccountNumber = account.AccountNumber,
-                                DisplayName = account.DisplayName,
-                                IsDefault = account.IsDefault,
-                                IsActive = account.IsActive,
-                                ApprovalStatus = account.ApprovalStatus.ToString()
-                            }
-                        }
+                        Accounts = accounts
                     }
                 },
                 correlationId: account.Id.ToString(),
@@ -82,5 +75,48 @@ public class ConnectionChangeNotifier : IConnectionChangeNotifier
             _logger.LogError(ex,
                 "Could not queue the Merchant360 notification for connection {ConnectionId}", account.Id);
         }
+    }
+
+    /// <summary>
+    /// Every account the merchant holds with this partner, not just the one that changed.
+    /// </summary>
+    /// <remarks>
+    /// Merchant360 reads this set declaratively - it is how they learn which account is the
+    /// default. Sending only the changed row would tell them a newly approved sub-account is
+    /// "not default" while naming no account that is, and a declarative reader would conclude
+    /// the sibling it does not mention has gone away.
+    ///
+    /// Siblings are matched on ExternalTenantId rather than TenantId because a denied request
+    /// never received a tenant, and a denial is precisely a case worth notifying.
+    /// </remarks>
+    private async Task<List<SubscriptionAccountDto>> BuildAccountSetAsync(
+        TenantPartnerAccount account, CancellationToken cancellationToken)
+    {
+        // The changed row goes in from the caller's instance: its new status is already applied
+        // there, which a freshly read copy is not guaranteed to show.
+        var set = new List<TenantPartnerAccount> { account };
+
+        if (account.OrganizationId is int organizationId)
+        {
+            var all = await _accounts.GetConnectionsAsync(organizationId, null, cancellationToken);
+            set.AddRange(all.Where(c =>
+                c.Id != account.Id
+                && c.TradingPartnerId == account.TradingPartnerId
+                && string.Equals(c.ExternalTenantId, account.ExternalTenantId, StringComparison.OrdinalIgnoreCase)));
+        }
+
+        return set
+            .OrderByDescending(c => c.IsDefault)
+            .ThenBy(c => c.AccountNumber, StringComparer.OrdinalIgnoreCase)
+            .Select(c => new SubscriptionAccountDto
+            {
+                PartnerConnectionId = c.Id,
+                AccountNumber = c.AccountNumber,
+                DisplayName = c.DisplayName,
+                IsDefault = c.IsDefault,
+                IsActive = c.IsActive,
+                ApprovalStatus = c.ApprovalStatus.ToString()
+            })
+            .ToList();
     }
 }

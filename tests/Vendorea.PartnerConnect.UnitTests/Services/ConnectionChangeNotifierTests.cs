@@ -20,6 +20,7 @@ namespace Vendorea.PartnerConnect.UnitTests.Services;
 public class ConnectionChangeNotifierTests
 {
     private readonly Mock<ITradingPartnerRepository> _partners = new();
+    private readonly Mock<ITenantPartnerAccountRepository> _accounts = new();
     private readonly Mock<IOutboxService> _outbox = new();
     private readonly ConnectionChangeNotifier _notifier;
 
@@ -37,14 +38,26 @@ public class ConnectionChangeNotifierTests
             .Callback((string _, Merchant360SubscriptionStatusOutboxPayload p, string? _, string? _, int _, CancellationToken _) => _sent = p)
             .ReturnsAsync(Guid.NewGuid());
 
+        // No siblings unless a test says otherwise.
+        _accounts.Setup(a => a.GetConnectionsAsync(
+                It.IsAny<int?>(), It.IsAny<ConnectionApprovalStatus?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Array.Empty<TenantPartnerAccount>());
+
         _notifier = new ConnectionChangeNotifier(
-            _partners.Object, _outbox.Object, NullLogger<ConnectionChangeNotifier>.Instance);
+            _partners.Object, _accounts.Object, _outbox.Object,
+            NullLogger<ConnectionChangeNotifier>.Instance);
     }
+
+    private void Siblings(params TenantPartnerAccount[] rows) =>
+        _accounts.Setup(a => a.GetConnectionsAsync(
+                It.IsAny<int?>(), It.IsAny<ConnectionApprovalStatus?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(rows);
 
     private static TenantPartnerAccount Account(
         int id = 44, string number = "0033822.02",
         ConnectionApprovalStatus status = ConnectionApprovalStatus.Approved,
-        bool isActive = true, int? tenantId = 7, string externalTenantId = "4") => new()
+        bool isActive = true, int? tenantId = 7, string externalTenantId = "4",
+        bool isDefault = false) => new()
     {
         Id = id,
         TenantId = tenantId,
@@ -54,7 +67,8 @@ public class ConnectionChangeNotifierTests
         AccountNumber = number,
         DisplayName = "Discount account",
         ApprovalStatus = status,
-        IsActive = isActive
+        IsActive = isActive,
+        IsDefault = isDefault
     };
 
     [Fact]
@@ -63,6 +77,7 @@ public class ConnectionChangeNotifierTests
         await _notifier.NotifyAsync(Account(), ConnectionApprovalStatus.Pending, "admin@vendorea.com");
 
         _sent.Should().NotBeNull();
+        // No siblings here, so the set is the one account.
         var account = _sent!.Request.Accounts.Should().ContainSingle().Subject;
         account.PartnerConnectionId.Should().Be(44, "this is what Merchant360 puts on an order");
         account.AccountNumber.Should().Be("0033822.02");
@@ -95,12 +110,68 @@ public class ConnectionChangeNotifierTests
     }
 
     [Fact]
-    public async Task Only_the_changed_account_is_carried()
+    public async Task The_whole_account_set_is_carried_not_only_the_changed_one()
     {
-        // Not the dealer's whole set: approving one addition is not a change to the others.
+        // This asserted the opposite until a live approval on test disproved it. Approving the
+        // sub-account 0033822.01 sent Merchant360 a single entry reading isDefault:false, naming
+        // no account that WAS default and not mentioning the sibling 0033822.00 at all. Merchant360
+        // reads this set declaratively, so that payload says "one account, no default" - wrong on
+        // both counts, and it invites them to drop the account the dealer actually prices from.
+        var existing = Account(id: 40, number: "0033822.00", isDefault: true);
+        Siblings(existing);
+
         await _notifier.NotifyAsync(Account(), ConnectionApprovalStatus.Pending, null);
 
-        _sent!.Request.Accounts.Should().HaveCount(1);
+        _sent!.Request.Accounts.Should().HaveCount(2);
+        _sent.Request.Accounts.Should().ContainSingle(a => a.IsDefault)
+            .Which.AccountNumber.Should().Be("0033822.00", "the default must be nameable");
+        _sent.Request.AccountNumber.Should().Be("0033822.02", "the changed row is still identified");
+    }
+
+    [Fact]
+    public async Task Accounts_of_other_partners_and_other_merchants_are_excluded()
+    {
+        Siblings(
+            Account(id: 40, number: "0033822.00", isDefault: true),
+            new TenantPartnerAccount
+            {
+                Id = 41, OrganizationId = 1, ExternalTenantId = "4",
+                TradingPartnerId = 2, AccountNumber = "ARLI-1"
+            },
+            Account(id: 42, number: "9999999.00", externalTenantId: "5"));
+
+        await _notifier.NotifyAsync(Account(), ConnectionApprovalStatus.Pending, null);
+
+        _sent!.Request.Accounts.Select(a => a.AccountNumber)
+            .Should().BeEquivalentTo(new[] { "0033822.00", "0033822.02" });
+    }
+
+    [Fact]
+    public async Task The_changed_rows_new_status_wins_over_a_stale_read()
+    {
+        // The repository may hand back a copy still carrying the pre-decision status. The
+        // caller's instance is the one the operator just changed.
+        Siblings(Account(id: 44, number: "0033822.02", status: ConnectionApprovalStatus.Pending));
+
+        await _notifier.NotifyAsync(Account(), ConnectionApprovalStatus.Pending, null);
+
+        _sent!.Request.Accounts.Should().ContainSingle()
+            .Which.ApprovalStatus.Should().Be("Approved");
+    }
+
+    [Fact]
+    public async Task A_denial_still_reports_the_set_even_with_no_tenant()
+    {
+        // The sibling lookup keys on ExternalTenantId, so it works for a row that never got a
+        // tenant. Merchant360 learns the denial without losing sight of the live account.
+        Siblings(Account(id: 40, number: "0033822.00", isDefault: true));
+
+        await _notifier.NotifyAsync(
+            Account(status: ConnectionApprovalStatus.Denied, isActive: false, tenantId: null),
+            ConnectionApprovalStatus.Pending, null);
+
+        _sent!.Request.Accounts.Should().HaveCount(2);
+        _sent.Request.Accounts.Should().ContainSingle(a => a.ApprovalStatus == "Denied");
     }
 
     [Fact]
