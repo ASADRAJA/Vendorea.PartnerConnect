@@ -11,15 +11,20 @@ public class TenantConnectionService : ITenantConnectionService
     private readonly IOrganizationRepository _organizationRepository;
     private readonly ITenantPartnerAccountRepository _connectionRepository;
     private readonly ILogger<TenantConnectionService> _logger;
+    private readonly IPartnerAccountVerifier? _accountVerifier;
 
     public TenantConnectionService(
         IOrganizationRepository organizationRepository,
         ITenantPartnerAccountRepository connectionRepository,
-        ILogger<TenantConnectionService> logger)
+        ILogger<TenantConnectionService> logger,
+        IPartnerAccountVerifier? accountVerifier = null)
     {
         _organizationRepository = organizationRepository;
         _connectionRepository = connectionRepository;
         _logger = logger;
+        // Optional: with no verifier every addition queues for an operator, which is the behaviour
+        // this replaces. Nothing is auto-approved by its absence.
+        _accountVerifier = accountVerifier;
     }
 
     public async Task<RequestConnectionResult> RequestConnectionAsync(
@@ -194,6 +199,7 @@ public class TenantConnectionService : ITenantConnectionService
         var unchanged = new List<TenantPartnerAccount>();
         var disabled = new List<TenantPartnerAccount>();
         var addedPending = new List<TenantPartnerAccount>();
+        var autoApprovedAccounts = new List<TenantPartnerAccount>();
         var reactivated = new List<TenantPartnerAccount>();
 
         // Omitted means disabled. Never deleted: the rows carry orders and price history, and an
@@ -224,9 +230,24 @@ public class TenantConnectionService : ITenantConnectionService
 
             if (match is null)
             {
-                // An addition is a claim to hold that account with the partner, so it queues for
-                // approval rather than becoming usable on the dealer's say-so.
+                // An addition is a claim to hold that account with the partner. The dealer's say-so
+                // is not enough, but nor is an operator's: the approval screen shows only what the
+                // dealer typed, so a human approving it is a rubber stamp. Ask the partner instead.
+                //
+                // Only for a dealer who already holds an approved account with this partner. The
+                // FIRST account is the relationship itself and still needs a person - and there is
+                // no established account to authenticate the check with anyway.
                 var template = existing[0];
+                var established = existing.Any(c =>
+                    c.ApprovalStatus == ConnectionApprovalStatus.Approved && c.IsActive);
+
+                var verification = established && _accountVerifier is not null
+                    ? await _accountVerifier.VerifyAsync(
+                        organizationId, externalTenantId, tradingPartnerId, want.AccountNumber, cancellationToken)
+                    : AccountVerificationResult.Unavailable(
+                        established ? "No account verifier configured" : "First account with this partner");
+
+                var autoApproved = verification.Status == AccountVerificationStatus.Verified;
                 var created = await _connectionRepository.AddAsync(new TenantPartnerAccount
                 {
                     OrganizationId = organizationId,
@@ -242,12 +263,39 @@ public class TenantConnectionService : ITenantConnectionService
                     SpecialIdentifyingCode = string.IsNullOrWhiteSpace(want.SpecialIdentifyingCode)
                         ? want.AccountNumber
                         : want.SpecialIdentifyingCode,
-                    ApprovalStatus = ConnectionApprovalStatus.Pending,
-                    IsActive = false,
+                    ApprovalStatus = autoApproved
+                        ? ConnectionApprovalStatus.Approved
+                        : ConnectionApprovalStatus.Pending,
+                    IsActive = autoApproved,
+                    // Only the tenant link makes an account usable, and an auto-approved addition
+                    // belongs to a dealer who already has one - so it is taken from the sibling
+                    // rather than left for an operator to resolve.
+                    TenantId = autoApproved ? template.TenantId : null,
+                    VerifiedAt = autoApproved ? DateTime.UtcNow : null,
+                    DecidedAt = autoApproved ? DateTime.UtcNow : null,
+                    // Carried either way: on a hold it is what tells an operator why, and on a pass
+                    // it records what the partner said when asked.
+                    DecisionReason = verification.Message,
                     CreatedAt = DateTime.UtcNow
                 }, cancellationToken);
 
-                addedPending.Add(created);
+                if (autoApproved)
+                {
+                    autoApprovedAccounts.Add(created);
+                    _logger.LogInformation(
+                        "Account {AccountId} ({AccountNumber}) auto-approved for tenant {ExternalTenantId}: " +
+                        "the partner confirmed it",
+                        created.Id, created.AccountNumber, externalTenantId);
+                }
+                else
+                {
+                    addedPending.Add(created);
+                    _logger.LogInformation(
+                        "Account {AccountId} ({AccountNumber}) queued for approval for tenant " +
+                        "{ExternalTenantId} ({VerificationStatus}): {Reason}",
+                        created.Id, created.AccountNumber, externalTenantId,
+                        verification.Status, verification.Message ?? "no detail");
+                }
                 continue;
             }
 
@@ -333,11 +381,16 @@ public class TenantConnectionService : ITenantConnectionService
 
         _logger.LogInformation(
             "Refreshed accounts for tenant {ExternalTenantId} partner {PartnerId}: " +
-            "{Unchanged} unchanged, {Disabled} disabled, {Added} added, {Reactivated} reactivated",
+            "{Unchanged} unchanged, {Disabled} disabled, {Added} added, {AutoApproved} auto-approved, " +
+            "{Reactivated} reactivated",
             externalTenantId, tradingPartnerId,
-            unchanged.Count, disabled.Count, addedPending.Count, reactivated.Count);
+            unchanged.Count, disabled.Count, addedPending.Count, autoApprovedAccounts.Count,
+            reactivated.Count);
 
-        return RefreshAccountsResult.Succeeded(unchanged, disabled, addedPending, reactivated);
+        // Auto-approved accounts are reported as added: from the merchant's side they are new
+        // accounts, and the status on each one already says which are usable now.
+        return RefreshAccountsResult.Succeeded(
+            unchanged, disabled, addedPending.Concat(autoApprovedAccounts).ToList(), reactivated);
     }
 
     /// <summary>

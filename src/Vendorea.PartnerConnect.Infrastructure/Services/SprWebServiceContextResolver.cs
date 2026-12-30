@@ -54,11 +54,19 @@ public class SprWebServiceContextResolver
     /// the wire as the number SPR prices against, so a caller must not be able to name an account
     /// the dealer does not hold.
     /// </param>
+    /// <param name="candidateAccountNumber">
+    /// An account number to price against that has no row yet, for asking SPR whether it knows an
+    /// account a dealer has only just claimed. The tenant still authenticates with its own default
+    /// account's GroupCode, so only the pricing account is unproven - which is the whole question.
+    /// Ignored when <paramref name="partnerConnectionId"/> is given; never reachable from a
+    /// request, because a caller naming an arbitrary number is exactly what the id check prevents.
+    /// </param>
     public async Task<SprWebServiceContextResult> ResolveAsync(
         int organizationId,
         string externalTenantId,
         CancellationToken cancellationToken,
-        int? partnerConnectionId = null)
+        int? partnerConnectionId = null,
+        string? candidateAccountNumber = null)
     {
         var partner = await _partnerRepository.GetByCodeAsync(SprPartnerCode, cancellationToken);
         if (partner is null)
@@ -107,6 +115,13 @@ public class SprWebServiceContextResolver
 
         var connection = defaultAccount;
 
+        // A number with no row yet overrides the pricing account, but only when the caller did not
+        // name a real one. GroupCode below still comes from the default account, so the tenant
+        // authenticates as itself and an unknown CustNumber is the only thing SPR can object to.
+        var unprovenAccount = partnerConnectionId is null && !string.IsNullOrWhiteSpace(candidateAccountNumber)
+            ? candidateAccountNumber
+            : null;
+
         // GroupCode is PER-TENANT: each SPR-subscribed tenant is itself an SPR customer with its own
         // web-services group code, stored on the connection (SpecialIdentifyingCode). It is DISTINCT
         // from the dealer's customer/account number. UserID/Password/BaseUrl remain the shared,
@@ -127,9 +142,9 @@ public class SprWebServiceContextResolver
             // CustNumber is the account SPR PRICES against and follows the requested one.
             // Taking both from the same row would send a sub-account number as the group code,
             // which is not a web-services identity and would fail authentication.
-            CustNumber = pricingAccount.AccountNumber,
-            PricingAccountId = pricingAccount.Id,
-            PricingAccountNumber = pricingAccount.AccountNumber,
+            CustNumber = unprovenAccount ?? pricingAccount.AccountNumber,
+            PricingAccountId = unprovenAccount is null ? pricingAccount.Id : null,
+            PricingAccountNumber = unprovenAccount ?? pricingAccount.AccountNumber,
             TimeoutSeconds = config.WebServicesTimeoutSeconds
         });
     }

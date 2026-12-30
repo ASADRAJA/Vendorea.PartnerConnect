@@ -24,6 +24,7 @@ public class MultiAccountConnectionRequestTests
     private const int OrgId = 1;
 
     private readonly Mock<IOrganizationRepository> _orgs = new();
+    private readonly Mock<IPartnerAccountVerifier> _verifier = new();
     private readonly Mock<ITenantPartnerAccountRepository> _accounts = new();
     private readonly List<TenantPartnerAccount> _existing = new();
     private readonly List<TenantPartnerAccount> _added = new();
@@ -53,8 +54,14 @@ public class MultiAccountConnectionRequestTests
                 return a;
             });
 
+        // Unless a test says otherwise the partner cannot be reached, which must never auto-approve.
+        _verifier.Setup(v => v.VerifyAsync(
+                It.IsAny<int>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(AccountVerificationResult.Unavailable("not reachable in tests"));
+
         _service = new TenantConnectionService(
-            _orgs.Object, _accounts.Object, NullLogger<TenantConnectionService>.Instance);
+            _orgs.Object, _accounts.Object, NullLogger<TenantConnectionService>.Instance,
+            _verifier.Object);
     }
 
     private static RequestConnectionInput Request(params RequestConnectionAccountInput[] accounts) =>
@@ -384,5 +391,112 @@ public class MultiAccountConnectionRequestTests
         result.Disabled.Should().BeEmpty("it was already out of service");
         suspended.IsActive.Should().BeFalse();
         suspended.IsOperatorSuspended.Should().BeTrue();
+    }
+
+    // ---- Asking the partner instead of asking an operator ----
+
+    private void PartnerSays(AccountVerificationResult result) =>
+        _verifier.Setup(v => v.VerifyAsync(
+                It.IsAny<int>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(result);
+
+    private RequestConnectionAccountInput[] BothAccounts() => new[]
+    {
+        new RequestConnectionAccountInput("0033822.00", IsDefault: true),
+        new RequestConnectionAccountInput("0033822.01", IsDefault: false)
+    };
+
+    [Fact]
+    public async Task An_added_account_the_partner_confirms_is_approved_without_an_operator()
+    {
+        // The approval screen shows only what the dealer typed, so a human approving this is a
+        // rubber stamp. SPR can actually answer the question, so it is asked.
+        Existing("0033822.00", ConnectionApprovalStatus.Approved, isActive: true, id: 11);
+        PartnerSays(AccountVerificationResult.Verified("OK"));
+
+        var result = await _service.RefreshAccountsAsync(OrgId, ExternalTenantId, PartnerId, BothAccounts());
+
+        result.Success.Should().BeTrue();
+        var added = _added.Should().ContainSingle().Subject;
+        added.AccountNumber.Should().Be("0033822.01");
+        added.ApprovalStatus.Should().Be(ConnectionApprovalStatus.Approved);
+        added.IsActive.Should().BeTrue();
+        added.TenantId.Should().Be(1, "it inherits the link from the sibling that is already approved");
+        added.IsDefault.Should().BeFalse("it was not nominated");
+    }
+
+    [Fact]
+    public async Task An_added_account_the_partner_rejects_is_held_with_the_reason()
+    {
+        // The operator needs to see why. "No Customer match found" is a different conversation
+        // from an account that simply has not been checked yet.
+        Existing("0033822.00", ConnectionApprovalStatus.Approved, isActive: true, id: 11);
+        PartnerSays(AccountVerificationResult.Rejected("There was No Customer match found for '0033822.01'."));
+
+        var result = await _service.RefreshAccountsAsync(OrgId, ExternalTenantId, PartnerId, BothAccounts());
+
+        result.Success.Should().BeTrue("a rejected addition does not fail the whole refresh");
+        var added = _added.Should().ContainSingle().Subject;
+        added.ApprovalStatus.Should().Be(ConnectionApprovalStatus.Pending);
+        added.IsActive.Should().BeFalse();
+        added.TenantId.Should().BeNull();
+        added.DecisionReason.Should().Contain("No Customer match found");
+    }
+
+    [Fact]
+    public async Task An_unreachable_partner_holds_the_account_rather_than_approving_it()
+    {
+        // An outage must not become an approval. Unavailable is not a pass.
+        Existing("0033822.00", ConnectionApprovalStatus.Approved, isActive: true, id: 11);
+        PartnerSays(AccountVerificationResult.Unavailable("Connection timed out"));
+
+        await _service.RefreshAccountsAsync(OrgId, ExternalTenantId, PartnerId, BothAccounts());
+
+        var added = _added.Should().ContainSingle().Subject;
+        added.ApprovalStatus.Should().Be(ConnectionApprovalStatus.Pending);
+        added.IsActive.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task The_first_account_with_a_partner_is_never_auto_approved()
+    {
+        // That one is the relationship itself, and there is no established account to authenticate
+        // the check with. Even a partner saying yes does not bypass the operator here.
+        Existing("0033822.00", ConnectionApprovalStatus.Pending, isActive: false, id: 11);
+        PartnerSays(AccountVerificationResult.Verified("OK"));
+
+        await _service.RefreshAccountsAsync(OrgId, ExternalTenantId, PartnerId, BothAccounts());
+
+        _added.Should().ContainSingle().Which.ApprovalStatus
+            .Should().Be(ConnectionApprovalStatus.Pending);
+        _verifier.Verify(v => v.VerifyAsync(
+                It.IsAny<int>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string>(), It.IsAny<CancellationToken>()),
+            Times.Never, "there is nothing to authenticate the check with");
+    }
+
+    [Fact]
+    public async Task With_no_verifier_configured_every_addition_queues_as_before()
+    {
+        var service = new TenantConnectionService(
+            _orgs.Object, _accounts.Object, NullLogger<TenantConnectionService>.Instance);
+        Existing("0033822.00", ConnectionApprovalStatus.Approved, isActive: true, id: 11);
+
+        await service.RefreshAccountsAsync(OrgId, ExternalTenantId, PartnerId, BothAccounts());
+
+        _added.Should().ContainSingle().Which.ApprovalStatus
+            .Should().Be(ConnectionApprovalStatus.Pending);
+    }
+
+    [Fact]
+    public async Task The_account_being_claimed_is_the_one_checked()
+    {
+        // Not the default, and not the sibling: the number under verification is the new one.
+        Existing("0033822.00", ConnectionApprovalStatus.Approved, isActive: true, id: 11);
+        PartnerSays(AccountVerificationResult.Verified("OK"));
+
+        await _service.RefreshAccountsAsync(OrgId, ExternalTenantId, PartnerId, BothAccounts());
+
+        _verifier.Verify(v => v.VerifyAsync(
+            OrgId, ExternalTenantId, PartnerId, "0033822.01", It.IsAny<CancellationToken>()), Times.Once);
     }
 }
