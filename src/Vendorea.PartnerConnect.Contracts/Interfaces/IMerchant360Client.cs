@@ -780,6 +780,20 @@ public class SubscriptionStatusChangedDto
     public string ChangedBy { get; set; } = string.Empty;
 
     /// <summary>
+    /// The accounts whose state changed, each with the id Merchant360 sends on orders and live
+    /// price checks.
+    /// </summary>
+    /// <remarks>
+    /// The changed accounts only, not the whole set: approving one addition should not look like
+    /// a change to the others. For the full picture the caller reads GET /api/v1/org/connections.
+    ///
+    /// Without this a tenant with several accounts is told its state changed but not which
+    /// account changed - and a newly approved account's id never reaches Merchant360, so it
+    /// cannot place an order against it.
+    /// </remarks>
+    public List<SubscriptionAccountDto> Accounts { get; set; } = new();
+
+    /// <summary>
     /// Reason for the change (e.g., denial reason).
     /// </summary>
     public string? Reason { get; set; }
@@ -806,6 +820,19 @@ public class SubscriptionStatusChangedDto
     /// Populated when status changes to Approved.
     /// </summary>
     public int? PCMerchantId { get; set; }
+}
+
+/// <summary>One account on a subscription-status callback.</summary>
+public class SubscriptionAccountDto
+{
+    /// <summary>The id Merchant360 sends as PartnerConnectionId on orders and price checks.</summary>
+    public int PartnerConnectionId { get; set; }
+
+    public string AccountNumber { get; set; } = string.Empty;
+    public string? DisplayName { get; set; }
+    public bool IsDefault { get; set; }
+    public bool IsActive { get; set; }
+    public string ApprovalStatus { get; set; } = string.Empty;
 }
 
 #endregion

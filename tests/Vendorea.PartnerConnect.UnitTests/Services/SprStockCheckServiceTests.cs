@@ -57,6 +57,10 @@ public class SprStockCheckServiceTests
                     AccountNumber = "ASAD-SPR-001",
                     SpecialIdentifyingCode = "TENANT-GRP-3", // per-tenant SPR web-services group code
                     IsActive = true,
+                    // The tenant's default account. Since the resolver selects the default rather
+                    // than the first match, a fixture without one is a tenant with no basis for
+                    // pricing - which the resolver now reports instead of guessing.
+                    IsDefault = true,
                     ApprovalStatus = ConnectionApprovalStatus.Approved,
                     Tenant = new Tenant { Status = TenantStatus.Active },
                     Organization = new Organization { Status = OrganizationStatus.Active }
@@ -127,6 +131,10 @@ public class SprStockCheckServiceTests
                     AccountNumber = "ASAD-SPR-001",
                     SpecialIdentifyingCode = null, // no per-tenant group code set
                     IsActive = true,
+                    // The tenant's default account. Since the resolver selects the default rather
+                    // than the first match, a fixture without one is a tenant with no basis for
+                    // pricing - which the resolver now reports instead of guessing.
+                    IsDefault = true,
                     ApprovalStatus = ConnectionApprovalStatus.Approved,
                     Tenant = new Tenant { Status = TenantStatus.Active },
                     Organization = new Organization { Status = OrganizationStatus.Active }

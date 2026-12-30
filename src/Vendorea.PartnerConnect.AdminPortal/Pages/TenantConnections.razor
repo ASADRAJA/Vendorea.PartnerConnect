@@ -91,8 +91,25 @@
                                         <td>@(c.PartnerName ?? $"Partner #{c.TradingPartnerId}")</td>
                                         <td><code>@c.ExternalTenantId</code></td>
                                         <td>@($"{c.ContactFirstName} {c.ContactLastName}".Trim())</td>
-                                        <td>@c.AccountNumber</td>
-                                        <td><span class="badge @StatusBadge(c.ApprovalStatus)">@c.ApprovalStatus</span></td>
+                                        <td>
+                                            @c.AccountNumber
+                                            @if (c.IsDefault)
+                                            {
+                                                <span class="badge bg-primary ms-1" title="The account the price file is published against">Default</span>
+                                            }
+                                            @if (!string.IsNullOrWhiteSpace(c.DisplayName))
+                                            {
+                                                <br>
+                                                <small class="text-muted">@c.DisplayName</small>
+                                            }
+                                        </td>
+                                        <td>
+                                            <span class="badge @StatusBadge(c.DisplayStatus)">@c.DisplayStatus</span>
+                                            @if (c.IsOperatorSuspended && !string.IsNullOrWhiteSpace(c.OperatorSuspendReason))
+                                            {
+                                                <span class="oi oi-info ms-1 text-muted" title="@c.OperatorSuspendReason"></span>
+                                            }
+                                        </td>
                                         <td>@Tz.Format(c.CreatedAt, "d")</td>
                                         <td>
                                             @if (c.ApprovalStatus == "Pending")
@@ -100,6 +117,18 @@
                                                 <AuthorizeView Policy="RequireOperator" Context="auth">
                                                     <button class="btn btn-sm btn-success me-1" @onclick="() => Approve(c.Id)" title="Approve"><span class="oi oi-check"></span></button>
                                                     <button class="btn btn-sm btn-outline-danger me-1" @onclick="() => ShowDenyModal(c)" title="Deny"><span class="oi oi-x"></span></button>
+                                                </AuthorizeView>
+                                            }
+                                            else if (c.ApprovalStatus == "Approved" && c.IsOperatorSuspended)
+                                            {
+                                                <AuthorizeView Policy="RequireOperator" Context="auth">
+                                                    <button class="btn btn-sm btn-outline-success me-1" @onclick="() => Enable(c.Id)" disabled="@isSubmitting" title="Re-enable"><span class="oi oi-media-play"></span></button>
+                                                </AuthorizeView>
+                                            }
+                                            else if (c.ApprovalStatus == "Approved" && c.IsActive)
+                                            {
+                                                <AuthorizeView Policy="RequireOperator" Context="auth">
+                                                    <button class="btn btn-sm btn-outline-warning me-1" @onclick="() => ShowSuspendModal(c)" title="Suspend"><span class="oi oi-media-pause"></span></button>
                                                 </AuthorizeView>
                                             }
                                             <button class="btn btn-sm btn-outline-info" @onclick="() => ShowDetails(c)" title="Details"><span class="oi oi-eye"></span></button>
@@ -206,6 +235,69 @@
     </div>
 }
 
+@* Suspend Modal *@
+@if (showSuspendModal && selected != null)
+{
+    <div class="modal fade show d-block" tabindex="-1" style="background: rgba(0,0,0,.5)">
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content">
+                <div class="modal-header bg-warning">
+                    <h5 class="modal-title">Suspend Connection</h5>
+                    <button type="button" class="btn-close" @onclick="CloseModals"></button>
+                </div>
+                <div class="modal-body">
+                    <p class="mb-2">
+                        Stop trading on <strong>@selected.AccountNumber</strong>
+                        @if (!string.IsNullOrWhiteSpace(selected.TenantName))
+                        {
+                            <text> for <strong>@selected.TenantName</strong></text>
+                        }?
+                    </p>
+                    <p class="text-muted small">
+                        Orders and stock checks on this account stop immediately. The dealer can
+                        lift this by submitting the account again from their portal, so use it to
+                        stop trading now rather than to block the account permanently.
+                    </p>
+
+                    @if (replacementCandidates.Count > 0)
+                    {
+                        <div class="alert alert-warning py-2">@suspendError</div>
+                        <label class="form-label">New default account</label>
+                        <select class="form-select" @bind="replacementAccountId">
+                            <option value="">Choose an account…</option>
+                            @foreach (var candidate in replacementCandidates)
+                            {
+                                <option value="@candidate.Id">
+                                    @candidate.AccountNumber@(string.IsNullOrWhiteSpace(candidate.DisplayName) ? "" : $" — {candidate.DisplayName}")
+                                </option>
+                            }
+                        </select>
+                        <div class="form-text">
+                            The dealer's prices come from their default account, so suspending this
+                            one requires saying which account takes over.
+                        </div>
+                    }
+                    else if (!string.IsNullOrWhiteSpace(suspendError))
+                    {
+                        <div class="alert alert-danger py-2">@suspendError</div>
+                    }
+
+                    <label class="form-label mt-3">Reason (optional)</label>
+                    <textarea class="form-control" rows="2" @bind="decisionReason"
+                              placeholder="Recorded for operators; not shown to the dealer"></textarea>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" @onclick="CloseModals">Cancel</button>
+                    <button type="button" class="btn btn-warning" @onclick="Suspend"
+                            disabled="@(isSubmitting || (replacementCandidates.Count > 0 && replacementAccountId is null))">
+                        Suspend
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+}
+
 @* Deny Modal *@
 @if (showDenyModal && selected != null)
 {
@@ -245,7 +337,18 @@
                         <dt class="col-5">Partner</dt><dd class="col-7">@selected.PartnerName</dd>
                         <dt class="col-5">Tenant's Org Id</dt><dd class="col-7">@selected.ExternalTenantId</dd>
                         <dt class="col-5">Tenant</dt><dd class="col-7">@(selected.TenantName ?? "(created on approval)")</dd>
-                        <dt class="col-5">Account #</dt><dd class="col-7">@selected.AccountNumber</dd>
+                        <dt class="col-5">Account #</dt>
+                        <dd class="col-7">
+                            @selected.AccountNumber
+                            @if (selected.IsDefault)
+                            {
+                                <span class="badge bg-primary ms-1">Default</span>
+                            }
+                        </dd>
+                        @if (!string.IsNullOrWhiteSpace(selected.DisplayName))
+                        {
+                            <dt class="col-5">Label</dt><dd class="col-7">@selected.DisplayName</dd>
+                        }
                         <dt class="col-5">Contact</dt><dd class="col-7">@($"{selected.ContactFirstName} {selected.ContactLastName}".Trim())</dd>
                         <dt class="col-5">Special Code</dt><dd class="col-7">@selected.SpecialIdentifyingCode</dd>
                         <dt class="col-5">Status</dt><dd class="col-7">@selected.ApprovalStatus</dd>
@@ -284,7 +387,10 @@
     private bool isLoading = true;
     private bool isSubmitting;
 
-    private bool showRequestModal, showDenyModal, showDetailsModal;
+    private bool showRequestModal, showDenyModal, showDetailsModal, showSuspendModal;
+    private List<DefaultCandidate> replacementCandidates = new();
+    private int? replacementAccountId;
+    private string? suspendError;
     private TenantConnectionDto? selected;
     private CreateTenantConnectionRequest form = new();
     private int selectedOrgId;
@@ -356,7 +462,72 @@
 
     private void ShowDenyModal(TenantConnectionDto c) { selected = c; decisionReason = null; showDenyModal = true; }
     private void ShowDetails(TenantConnectionDto c) { selected = c; showDetailsModal = true; }
-    private void CloseModals() { showRequestModal = showDenyModal = showDetailsModal = false; selected = null; }
+    private void CloseModals()
+    {
+        showRequestModal = showDenyModal = showDetailsModal = showSuspendModal = false;
+        selected = null;
+        replacementCandidates = new();
+        replacementAccountId = null;
+        suspendError = null;
+    }
+
+    private void ShowSuspendModal(TenantConnectionDto c)
+    {
+        selected = c;
+        decisionReason = null;
+        replacementCandidates = new();
+        replacementAccountId = null;
+        suspendError = null;
+        showSuspendModal = true;
+    }
+
+    private async Task Suspend()
+    {
+        if (selected is null) return;
+
+        isSubmitting = true;
+        suspendError = null;
+        try
+        {
+            var result = await Api.SuspendConnectionAsync(selected.Id, decisionReason, replacementAccountId);
+            if (result.Success)
+            {
+                CloseModals();
+                await LoadConnections();
+                return;
+            }
+
+            // Suspending the default needs somewhere for the dealer's prices to come from. The API
+            // returns the accounts it will accept rather than choosing one on the operator's behalf.
+            if (result.ReplacementRequired)
+            {
+                replacementCandidates = result.Candidates.ToList();
+                suspendError = replacementCandidates.Count > 0
+                    ? "This is the dealer's default account. Choose which account becomes the default."
+                    : result.Error;
+                return;
+            }
+
+            suspendError = result.Error ?? "Could not suspend this account.";
+        }
+        finally
+        {
+            isSubmitting = false;
+        }
+    }
+
+    private async Task Enable(int id)
+    {
+        isSubmitting = true;
+        try
+        {
+            if (await Api.EnableConnectionAsync(id)) await LoadConnections();
+        }
+        finally
+        {
+            isSubmitting = false;
+        }
+    }
 
     private async Task CreateConnection()
     {
@@ -399,6 +570,8 @@
     {
         "Pending" => "bg-warning text-dark",
         "Approved" => "bg-success",
+        "Suspended" => "bg-secondary",
+        "Inactive" => "bg-light text-dark border",
         "Denied" => "bg-danger",
         _ => "bg-secondary"
     };

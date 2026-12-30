@@ -34,6 +34,15 @@ public class TenantPartnerAccountConfiguration : IEntityTypeConfiguration<Tenant
         builder.Property(e => e.DecisionReason)
             .HasMaxLength(1000);
 
+        builder.Property(e => e.OperatorSuspendedBy)
+            .HasMaxLength(256);
+
+        builder.Property(e => e.OperatorSuspendReason)
+            .HasMaxLength(1000);
+
+        // Computed from OperatorSuspendedAt; never stored.
+        builder.Ignore(e => e.IsOperatorSuspended);
+
         builder.Property(e => e.ContactFirstName)
             .HasMaxLength(100);
 
@@ -50,6 +59,20 @@ public class TenantPartnerAccountConfiguration : IEntityTypeConfiguration<Tenant
         builder.HasIndex(e => new { e.TenantId, e.TradingPartnerId, e.AccountNumber })
             .IsUnique()
             .HasFilter("\"TenantId\" IS NOT NULL");
+
+        // At most one default account per tenant per partner.
+        //
+        // The default is the account a partner publishes the price file against, and it decides
+        // what a dealer's storefront sells at. A tenant with two defaults has no answer to "what
+        // does this cost", and a tenant with none silently falls back to whichever account a query
+        // happened to return first - which is what the SPR web-service resolver used to do.
+        //
+        // Filtered so the rule applies only where it means something: rows without a tenant are
+        // unapproved requests, and a non-default account is unconstrained.
+        builder.HasIndex(e => new { e.TenantId, e.TradingPartnerId })
+            .IsUnique()
+            .HasDatabaseName("UX_TenantPartnerAccounts_OneDefaultPerPartner")
+            .HasFilter("\"IsDefault\" AND \"TenantId\" IS NOT NULL");
 
         builder.HasIndex(e => e.TenantId);
         builder.HasIndex(e => e.TradingPartnerId);

@@ -42,7 +42,8 @@ public class TradingPartnerSubscriptionsController : ControllerBase
             return error!;
 
         var result = await _connectionService.CancelConnectionAsync(
-            orgId, request.TenantId.ToString(), request.TradingPartnerId, cancellationToken);
+            orgId, request.TenantId.ToString(), request.TradingPartnerId, cancellationToken,
+            request.AccountNumber);
         return MapResult(result);
     }
 
@@ -59,7 +60,8 @@ public class TradingPartnerSubscriptionsController : ControllerBase
             return error!;
 
         var result = await _connectionService.UnsubscribeConnectionAsync(
-            orgId, request.TenantId.ToString(), request.TradingPartnerId, cancellationToken);
+            orgId, request.TenantId.ToString(), request.TradingPartnerId, cancellationToken,
+            request.AccountNumber);
         return MapResult(result);
     }
 
@@ -109,4 +111,11 @@ public class SubscriptionChangeRequest
 {
     public int TenantId { get; set; }
     public int TradingPartnerId { get; set; }
+
+    /// <summary>
+    /// Which account to act on. Optional while a tenant holds exactly one account with the partner;
+    /// required once it holds several, where omitting it returns 409 rather than acting on a row
+    /// chosen by query order. Prefer DELETE /api/v1/org/connections/{id}, which is unambiguous.
+    /// </summary>
+    public string? AccountNumber { get; set; }
 }

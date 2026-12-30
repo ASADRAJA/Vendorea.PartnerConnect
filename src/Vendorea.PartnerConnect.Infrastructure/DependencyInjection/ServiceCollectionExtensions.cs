@@ -60,6 +60,7 @@ public static class ServiceCollectionExtensions
         // Multi-Tenant and Order Services
         services.AddScoped<ITenantManagementService, TenantManagementService>();
         services.AddScoped<IOrderService, OrderService>();
+        services.AddScoped<IConnectionChangeNotifier, ConnectionChangeNotifier>();
         services.AddScoped<IOrderAutoProcessingService, OrderAutoProcessingService>();
 
         // Integration Order Intake Services
@@ -152,6 +153,7 @@ public static class ServiceCollectionExtensions
         // SPR interactive web services (live stock/price + freight for M360 dealers)
         services.AddScoped<SprWebServiceContextResolver>();
         services.AddScoped<ISprStockCheckService, SprStockCheckService>();
+        services.AddScoped<IPartnerAccountVerifier, SprPartnerAccountVerifier>();
         services.AddScoped<ISprFreightService, SprFreightService>();
 
         // EDI Document Processing Services

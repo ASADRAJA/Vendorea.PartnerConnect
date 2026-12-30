@@ -288,6 +288,13 @@ public class PriceFeedUploadDto
     public int TradingPartnerId { get; set; }
     public string? TradingPartnerCode { get; set; }
     public string? TradingPartnerName { get; set; }
+
+    /// <summary>The dealer account this price file was published against, if known.</summary>
+    public int? TenantPartnerAccountId { get; set; }
+
+    /// <summary>That account's number, for display.</summary>
+    public string? AccountNumber { get; set; }
+
     public string FileName { get; set; } = string.Empty;
     public string Status { get; set; } = string.Empty;
     public int RecordCount { get; set; }
@@ -626,6 +633,12 @@ public class OnboardOrganizationResult
 // Tenant-partner connection models
 public class TenantConnectionDto
 {
+    /// <summary>The dealer's own label for this account.</summary>
+    public string? DisplayName { get; set; }
+
+    /// <summary>The account the partner's price file is published against.</summary>
+    public bool IsDefault { get; set; }
+
     public int Id { get; set; }
     public int OrganizationId { get; set; }
     public string? OrganizationName { get; set; }
@@ -642,6 +655,28 @@ public class TenantConnectionDto
     public Dictionary<string, string> ConfirmationFields { get; set; } = new();
     public string ApprovalStatus { get; set; } = string.Empty;
     public string? DecisionReason { get; set; }
+
+    /// <summary>Whether PartnerConnect will trade on this account right now.</summary>
+    public bool IsActive { get; set; }
+
+    /// <summary>
+    /// True while a PartnerConnect operator has it suspended, as opposed to the merchant having
+    /// omitted it from an account refresh. Only an operator-suspended account can be re-enabled
+    /// here; a merchant-disabled one comes back when they resubmit it.
+    /// </summary>
+    public bool IsOperatorSuspended { get; set; }
+    public DateTime? OperatorSuspendedAt { get; set; }
+    public string? OperatorSuspendedBy { get; set; }
+    public string? OperatorSuspendReason { get; set; }
+
+    /// <summary>What an operator sees in the grid: Approved covers active and suspended alike.</summary>
+    public string DisplayStatus => ApprovalStatus switch
+    {
+        "Approved" when IsOperatorSuspended => "Suspended",
+        "Approved" when !IsActive => "Inactive",
+        _ => ApprovalStatus
+    };
+
     public DateTime CreatedAt { get; set; }
     public DateTime? DecidedAt { get; set; }
 }

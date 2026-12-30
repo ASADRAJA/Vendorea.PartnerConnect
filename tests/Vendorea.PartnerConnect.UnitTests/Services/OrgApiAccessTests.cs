@@ -93,8 +93,11 @@ public class TenantConnectionServiceTests
     {
         _orgRepo.Setup(r => r.GetByIdWithPartnersAsync(10, It.IsAny<CancellationToken>()))
             .ReturnsAsync(ActiveOrgWithPartner(10, 1));
-        _connRepo.Setup(r => r.ConnectionExistsAsync(10, "ext-1", 1, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(false);
+        // A dealer with no accounts yet. Duplicates are now judged per account number against the
+        // dealer's existing rows, because a second account for one tenant and partner is the whole
+        // point of multi-account connections.
+        _connRepo.Setup(r => r.GetConnectionsAsync(10, null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Array.Empty<TenantPartnerAccount>());
         _connRepo.Setup(r => r.AddAsync(It.IsAny<TenantPartnerAccount>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync((TenantPartnerAccount a, CancellationToken _) => { a.Id = 99; return a; });
 
@@ -135,8 +138,20 @@ public class TenantConnectionServiceTests
     {
         _orgRepo.Setup(r => r.GetByIdWithPartnersAsync(10, It.IsAny<CancellationToken>()))
             .ReturnsAsync(ActiveOrgWithPartner(10, 1));
-        _connRepo.Setup(r => r.ConnectionExistsAsync(10, "ext-1", 1, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(true);
+        // The same account number already registered for this tenant and partner.
+        _connRepo.Setup(r => r.GetConnectionsAsync(10, null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new[]
+            {
+                new TenantPartnerAccount
+                {
+                    Id = 1,
+                    OrganizationId = 10,
+                    ExternalTenantId = "ext-1",
+                    TradingPartnerId = 1,
+                    AccountNumber = "ACCT-1",
+                    ApprovalStatus = ConnectionApprovalStatus.Approved
+                }
+            });
 
         var result = await _sut.RequestConnectionAsync(10, ValidInput());
 

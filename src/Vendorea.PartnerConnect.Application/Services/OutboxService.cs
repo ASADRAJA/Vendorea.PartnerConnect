@@ -443,6 +443,10 @@ public class DefaultOutboxMessageProcessor : IOutboxMessageProcessor
                 await DeliverMerchant360InventorySnapshotAsync(message, cancellationToken);
                 break;
 
+            case Merchant360OutboxMessageTypes.SubscriptionStatus:
+                await DeliverMerchant360SubscriptionStatusAsync(message, cancellationToken);
+                break;
+
             case SalesOrderEventPublisher.OutboxMessageType:
                 await DeliverIntegrationEventAsync(message, cancellationToken);
                 break;
@@ -555,6 +559,29 @@ public class DefaultOutboxMessageProcessor : IOutboxMessageProcessor
         if (result is { Success: false })
         {
             ThrowDeliveryFailure("Merchant360 inventory snapshot notification", result.HttpStatusCode, result.ErrorMessage);
+        }
+    }
+
+    /// <summary>
+    /// Tells Merchant360 that a connection's approval state changed, with the accounts affected.
+    /// </summary>
+    /// <remarks>
+    /// Through the outbox rather than inline at approval: an approval must not fail because
+    /// Merchant360 was unreachable, and the notification must survive that rather than be lost.
+    /// It carries the newly approved account's id, which Merchant360 has no other way to learn
+    /// except by polling.
+    /// </remarks>
+    private async Task DeliverMerchant360SubscriptionStatusAsync(OutboxMessage message, CancellationToken cancellationToken)
+    {
+        if (CaptureInsteadOfDeliver(message)) return;
+
+        var payload = JsonSerializer.Deserialize<Merchant360SubscriptionStatusOutboxPayload>(message.Payload, _deserializeOptions)
+            ?? throw new InvalidOperationException("Invalid Merchant360 subscription status payload");
+
+        if (!await _merchant360Client.NotifySubscriptionStatusChangedAsync(payload.Request, cancellationToken))
+        {
+            throw new InvalidOperationException(
+                $"Merchant360 subscription status notification failed for tenant {payload.Request.TenantId}");
         }
     }
 

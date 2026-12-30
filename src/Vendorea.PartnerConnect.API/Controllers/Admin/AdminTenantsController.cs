@@ -16,6 +16,7 @@ public class AdminTenantsController : ControllerBase
     private readonly IOrganizationRepository _organizationRepository;
     private readonly ITenantPartnerAccountRepository _accountRepository;
     private readonly ITradingPartnerRepository _partnerRepository;
+    private readonly IConnectionChangeNotifier _notifier;
     private readonly ILogger<AdminTenantsController> _logger;
 
     public AdminTenantsController(
@@ -23,12 +24,14 @@ public class AdminTenantsController : ControllerBase
         IOrganizationRepository organizationRepository,
         ITenantPartnerAccountRepository accountRepository,
         ITradingPartnerRepository partnerRepository,
+        IConnectionChangeNotifier notifier,
         ILogger<AdminTenantsController> logger)
     {
         _tenantRepository = tenantRepository;
         _organizationRepository = organizationRepository;
         _accountRepository = accountRepository;
         _partnerRepository = partnerRepository;
+        _notifier = notifier;
         _logger = logger;
     }
 
@@ -350,8 +353,17 @@ public class AdminTenantsController : ControllerBase
         if (account == null)
             return NotFound();
 
+        var previousStatus = account.ApprovalStatus;
         account.IsActive = false;
+        // Deactivating the default would leave the dealer with no basis for pricing, and the
+        // resolver would refuse to quote. Cleared so the state is at least honest about it.
+        account.IsDefault = false;
+        account.UpdatedAt = DateTime.UtcNow;
         await _accountRepository.UpdateAsync(account, cancellationToken);
+
+        // An operator deactivating an account is a change Merchant360 cannot see. Without this
+        // they would keep sending orders on an account PartnerConnect will now refuse.
+        await _notifier.NotifyAsync(account, previousStatus, User?.Identity?.Name, cancellationToken);
 
         _logger.LogInformation("Deactivated partner account {AccountId}", accountId);
 

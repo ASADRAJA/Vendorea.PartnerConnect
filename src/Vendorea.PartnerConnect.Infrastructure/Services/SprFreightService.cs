@@ -31,6 +31,11 @@ public class SprFreightService : ISprFreightService
         var ctx = await _context.ResolveAsync(organizationId, request.ExternalTenantId, cancellationToken);
         switch (ctx.Status)
         {
+            case SprContextStatus.NoDefaultAccount:
+                // Surfaced as a configuration problem, not a missing connection: the tenant has
+                // active SPR accounts, but none is marked default, so there is no basis for
+                // choosing which to price against.
+                return new FreightOutcome(FreightStatus.NotConfigured, Error: "This tenant has no default SPR account; set one before requesting freight rates");
             case SprContextStatus.NotConfigured:
                 return new FreightOutcome(FreightStatus.NotConfigured, Error: "SPR web services are not configured for this partner");
             case SprContextStatus.NoActiveConnection:
