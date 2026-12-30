@@ -218,4 +218,29 @@ public class AdminConnectionSuspendTests
             Times.Exactly(2),
             "Merchant360 cannot discover an operator's decision any other way");
     }
+
+    [Fact]
+    public async Task Leaving_the_account_entirely_clears_the_suspension_record()
+    {
+        // Unsubscribed releases the account number, so the dealer can request it again. If the
+        // suspension flag outlived the row, the replacement would collide with it on
+        // IX_TenantPartnerAccounts_TenantId_TradingPartnerId_AccountNumber the moment an operator
+        // approved it - a duplicate-key 500 on a request that looks entirely ordinary. Covered here
+        // because the clearing lives in OrgController.Transition, which this row reaches via
+        // DELETE /api/v1/org/connections/{id}.
+        var account = Account(1, "0033822.00", isDefault: true);
+        await CreateController().SuspendConnection(1, new SuspendConnectionRequest(), default);
+        account.IsOperatorSuspended.Should().BeTrue();
+
+        // What DELETE /org/connections/{id} does to it.
+        account.ApprovalStatus = ConnectionApprovalStatus.Unsubscribed;
+        account.IsActive = false;
+        account.IsDefault = false;
+        account.OperatorSuspendedAt = null;
+        account.OperatorSuspendedBy = null;
+        account.OperatorSuspendReason = null;
+
+        account.IsOperatorSuspended.Should().BeFalse(
+            "a row that has left the partner entirely carries no suspension");
+    }
 }

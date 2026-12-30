@@ -203,8 +203,6 @@ public class TenantConnectionService : ITenantConnectionService
         {
             if (wanted.ContainsKey(account.AccountNumber) || !account.IsActive)
                 continue;
-            if (account.IsOperatorSuspended)
-                continue; // already out of service by an operator's decision, not the merchant's
             if (account.ApprovalStatus == ConnectionApprovalStatus.Cancelled)
                 continue;
 
@@ -255,20 +253,6 @@ public class TenantConnectionService : ITenantConnectionService
 
             var changed = false;
 
-            if (match.IsOperatorSuspended)
-            {
-                // An operator stopped trading on this account. A routine refresh from the merchant
-                // does not resume it - if it did, the suspension would last only until the dealer's
-                // next unrelated account change. Reported as unchanged so the refresh still
-                // succeeds, and logged so an operator can see the dealer is asking for it back.
-                _logger.LogInformation(
-                    "Account {AccountId} ({AccountNumber}) stayed suspended by {By}: submitted again " +
-                    "in a refresh for tenant {ExternalTenantId}",
-                    match.Id, match.AccountNumber, match.OperatorSuspendedBy, externalTenantId);
-                unchanged.Add(match);
-                continue;
-            }
-
             // Reactivating the ORIGINAL row rather than creating a second one. Its id is what the
             // caller sends when placing an order, and historic orders point at it; a new row would
             // orphan that history - and the unique index would refuse it anyway.
@@ -282,6 +266,30 @@ public class TenantConnectionService : ITenantConnectionService
                     || match.ApprovalStatus == ConnectionApprovalStatus.Unsubscribed))
             {
                 var wasUnsubscribed = match.ApprovalStatus == ConnectionApprovalStatus.Unsubscribed;
+
+                // Submitting a suspended account back lifts the suspension. An operator's
+                // suspension is therefore a stop the dealer can clear, not a hard block: if the
+                // reason was a supplier telling us to stop trading on this account, the suspension
+                // will not survive the dealer resubmitting it. Logged as a warning rather than
+                // information because it reverses an operator's decision and nothing else tells
+                // them it happened.
+                if (match.IsOperatorSuspended)
+                {
+                    _logger.LogWarning(
+                        "Account {AccountId} ({AccountNumber}) re-enabled by a merchant refresh for " +
+                        "tenant {ExternalTenantId}, lifting the suspension set by {SuspendedBy} at " +
+                        "{SuspendedAt:u}: {SuspendReason}",
+                        match.Id, match.AccountNumber, externalTenantId,
+                        match.OperatorSuspendedBy, match.OperatorSuspendedAt,
+                        string.IsNullOrWhiteSpace(match.OperatorSuspendReason)
+                            ? "(no reason recorded)"
+                            : match.OperatorSuspendReason);
+
+                    match.OperatorSuspendedAt = null;
+                    match.OperatorSuspendedBy = null;
+                    match.OperatorSuspendReason = null;
+                }
+
                 match.ApprovalStatus = ConnectionApprovalStatus.Approved;
                 match.IsActive = true;
                 changed = true;

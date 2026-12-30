@@ -118,11 +118,15 @@ public class TenantPartnerAccount
     /// When a PartnerConnect operator suspended this account, or null if they have not.
     /// </summary>
     /// <remarks>
-    /// Discriminates an operator suspension from a merchant one. Both leave the row
-    /// <c>Approved</c> with <c>IsActive = false</c>, but a refresh must restore the account the
-    /// merchant omitted and must NOT restore one an operator suspended - a routine account change
-    /// cannot quietly resume trading that PartnerConnect stopped, which is the whole point of
-    /// being able to stop it.
+    /// Records who stopped the account and why, for the audit trail and the portal. Both an
+    /// operator suspension and a merchant one leave the row <c>Approved</c> with
+    /// <c>IsActive = false</c>; this says which.
+    ///
+    /// It does not confer precedence. A merchant refresh that submits the account back lifts the
+    /// suspension and clears these fields, so a suspension is a stop the dealer can clear rather
+    /// than a hard block - if the reason was a supplier telling us to stop trading on the account,
+    /// it will not survive the dealer resubmitting it. Omitting the account from a refresh leaves
+    /// the suspension recorded, because that is the dealer saying they do not hold it.
     /// </remarks>
     public DateTime? OperatorSuspendedAt { get; set; }
 

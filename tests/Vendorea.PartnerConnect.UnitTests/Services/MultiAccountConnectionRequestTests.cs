@@ -313,15 +313,24 @@ public class MultiAccountConnectionRequestTests
         result.Reactivated.Should().BeEmpty();
     }
 
-    // ---- An operator's suspension outranks the merchant's submitted set ----
+    // ---- Resubmitting a suspended account lifts the suspension ----
+
+    private TenantPartnerAccount Suspended(string accountNumber, int id = 10)
+    {
+        var row = Existing(accountNumber, ConnectionApprovalStatus.Approved, isActive: false, id: id);
+        row.OperatorSuspendedAt = new DateTime(2026, 12, 29, 23, 0, 0, DateTimeKind.Utc);
+        row.OperatorSuspendedBy = "operator@vendorea.com";
+        row.OperatorSuspendReason = "Supplier asked us to stop";
+        return row;
+    }
 
     [Fact]
-    public async Task A_refresh_does_not_revive_an_operator_suspended_account()
+    public async Task A_refresh_re_enables_a_suspended_account()
     {
-        // Otherwise a suspension would last only until the dealer's next unrelated account change.
-        var suspended = Existing("0033822.01", ConnectionApprovalStatus.Approved);
-        suspended.OperatorSuspendedAt = new DateTime(2026, 12, 29, 23, 0, 0, DateTimeKind.Utc);
-        suspended.OperatorSuspendedBy = "operator@vendorea.com";
+        // This asserted the opposite until the precedence was reversed deliberately: a suspension
+        // is a stop the dealer can clear, not a hard block. Submitting the account back turns it
+        // on again, so a suspension does not survive the dealer resubmitting it.
+        var suspended = Suspended("0033822.01");
         Existing("0033822.00", ConnectionApprovalStatus.Approved, isActive: true, id: 11);
 
         var result = await _service.RefreshAccountsAsync(
@@ -332,20 +341,39 @@ public class MultiAccountConnectionRequestTests
                 new RequestConnectionAccountInput("0033822.01", IsDefault: false)
             });
 
-        result.Success.Should().BeTrue("the refresh still succeeds; only this account is held back");
-        suspended.IsActive.Should().BeFalse();
-        suspended.IsOperatorSuspended.Should().BeTrue();
-        result.Reactivated.Should().BeEmpty();
-        result.Unchanged.Should().Contain(a => a.AccountNumber == "0033822.01");
+        result.Success.Should().BeTrue();
+        suspended.IsActive.Should().BeTrue();
+        result.Reactivated.Should().ContainSingle().Which.AccountNumber.Should().Be("0033822.01");
     }
 
     [Fact]
-    public async Task A_refresh_that_omits_an_operator_suspended_account_leaves_it_alone()
+    public async Task Re_enabling_clears_the_suspension_rather_than_leaving_it_recorded()
     {
-        // It is already out of service by an operator's decision. Counting it as newly disabled by
-        // the merchant would misreport what the refresh did and overwrite who switched it off.
-        var suspended = Existing("0033822.01", ConnectionApprovalStatus.Approved);
-        suspended.OperatorSuspendedAt = new DateTime(2026, 12, 29, 23, 0, 0, DateTimeKind.Utc);
+        // The flag has to go, not just IsActive. A row that is active while still reading as
+        // suspended would show as Suspended in the portal and offer an Enable button that does
+        // nothing, and the admin Enable endpoint would refuse it as already enabled.
+        var suspended = Suspended("0033822.01");
+        Existing("0033822.00", ConnectionApprovalStatus.Approved, isActive: true, id: 11);
+
+        await _service.RefreshAccountsAsync(
+            OrgId, ExternalTenantId, PartnerId,
+            new[]
+            {
+                new RequestConnectionAccountInput("0033822.00", IsDefault: true),
+                new RequestConnectionAccountInput("0033822.01", IsDefault: false)
+            });
+
+        suspended.IsOperatorSuspended.Should().BeFalse();
+        suspended.OperatorSuspendedBy.Should().BeNull();
+        suspended.OperatorSuspendReason.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task A_refresh_that_omits_a_suspended_account_leaves_it_suspended()
+    {
+        // Only submitting it lifts the suspension. Omitting it is the dealer saying they do not
+        // hold the account, which must not quietly clear the operator's record of why it stopped.
+        var suspended = Suspended("0033822.01");
         Existing("0033822.00", ConnectionApprovalStatus.Approved, isActive: true, id: 11);
 
         var result = await _service.RefreshAccountsAsync(
@@ -353,7 +381,8 @@ public class MultiAccountConnectionRequestTests
             new[] { new RequestConnectionAccountInput("0033822.00", IsDefault: true) });
 
         result.Success.Should().BeTrue();
-        result.Disabled.Should().BeEmpty();
+        result.Disabled.Should().BeEmpty("it was already out of service");
+        suspended.IsActive.Should().BeFalse();
         suspended.IsOperatorSuspended.Should().BeTrue();
     }
 }

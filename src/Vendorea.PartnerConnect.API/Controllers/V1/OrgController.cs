@@ -569,6 +569,14 @@ public class OrgController : ControllerBase
         // later nomination fails on a duplicate key - leaving the dealer permanently unable to
         // have a default for this partner.
         connection.IsDefault = false;
+        // Leaving the account entirely also ends any operator suspension on it. Keeping the flag
+        // would outlive the row's usefulness: Unsubscribed releases the account number, so the
+        // dealer can request it again, and the new row would then collide with this one on
+        // IX_TenantPartnerAccounts_TenantId_TradingPartnerId_AccountNumber the moment an operator
+        // approved it - a duplicate-key 500 on a request that looks entirely ordinary.
+        connection.OperatorSuspendedAt = null;
+        connection.OperatorSuspendedBy = null;
+        connection.OperatorSuspendReason = null;
         connection.DecidedAt = DateTime.UtcNow;
         return true;
     }

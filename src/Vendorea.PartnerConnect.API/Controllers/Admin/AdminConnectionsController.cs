@@ -294,15 +294,16 @@ public class AdminConnectionsController : ControllerBase
     }
 
     /// <summary>
-    /// Suspends an approved, active account: PartnerConnect stops trading on it until an operator
-    /// re-enables it. The dealer cannot undo this and neither can a Merchant360 account refresh.
+    /// Suspends an approved, active account: PartnerConnect stops trading on it until it is
+    /// re-enabled here, or until the merchant submits the account back in an account refresh.
     /// </summary>
     /// <remarks>
     /// Suspension is not a denial. "Denied" means a request was refused; this account was live and
     /// has been switched off, so the row stays <c>Approved</c> and only IsActive is cleared - which
     /// MapStatus already renders as "Suspended" to the merchant. OperatorSuspendedAt is what
-    /// separates it from an account the MERCHANT disabled by omitting it from a refresh: that one
-    /// comes back when they resubmit it, this one does not.
+    /// separates it from an account the MERCHANT disabled by omitting it from a refresh, so an
+    /// operator can see which it was - but it does not outrank them: resubmitting the account in a
+    /// refresh lifts the suspension.
     /// </remarks>
     [HttpPost("{id:int}/suspend")]
     public async Task<IActionResult> SuspendConnection(
